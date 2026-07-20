@@ -1,4 +1,5 @@
 #include "SOFAHapticDevice.h"
+#include "HapticDriver.h"
 #include <sofa/core/ObjectFactory.h>
 #include <sofa/simulation/AnimateBeginEvent.h>
 #include <sofa/simulation/Node.h> // Needed for SearchRoot
@@ -27,23 +28,27 @@ SOFAHapticDevice::~SOFAHapticDevice()
 {
 
     // 1. Immediately null the singleton so the tick_callback skips logic
-    s_instance = nullptr; 
+    s_instance = nullptr;
 
     // 2. Stop the hardware threads
-    StopHaptics();
+    StopHaptics(); 
+}
 
-    // std::ofstream outFile("haptic_log.csv");
-    // outFile << "Time,Force,Penetration\n";
-    // for (const auto& e : m_logBuffer) {
-    //     outFile << e.timestamp << "," << e.forceNorm << "," << e.penetration << "\n";
-    // }
-    // outFile.close();
+void SOFAHapticDevice::cleanup()
+{
+    // 1. Safety first: Null the singleton so the tick_callback stops
+    s_instance = nullptr;
+
+    // 2. Stop the hardware while the component is still 'alive'
+    msg_info() << "Shutting down haptic hardware in cleanup()...";
+    StopHaptics();
 }
 
 void SOFAHapticDevice::init()
 {
     StartHaptics();
     SetScalingFactor(d_scale.getValue());
+    SetDamping(d_dampingForce.getValue());
     
     if (l_forceFeedback.empty())
     {
@@ -57,8 +62,6 @@ void SOFAHapticDevice::init()
 
     if (!m_forceFeedback)
         msg_warning() << "ForceFeedback component not found in scene graph.";
-    
-    // m_logBuffer.reserve(20000);
 }
 
 void SOFAHapticDevice::reinit()
@@ -92,8 +95,7 @@ void SOFAHapticDevice::handleEvent(sofa::core::objectmodel::Event* event) {
         GetOrientation(&u, &v, &w);
 
         Coord& posDevice = sofa::helper::getWriteOnlyAccessor(d_position);
-        double scale = d_scale.getValue();
-        posDevice.getCenter() = sofa::type::Vec3d(x*scale, y*scale, z*scale);
+        posDevice.getCenter() = sofa::type::Vec3d(x, y, z);
     }
 }
 

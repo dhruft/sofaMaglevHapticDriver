@@ -4,6 +4,7 @@
 using sofa::component::controller::SOFAHapticDevice;
 
 extern "C" {
+
     // This is the function SOFA looks for
     void initExternalModule()
     {

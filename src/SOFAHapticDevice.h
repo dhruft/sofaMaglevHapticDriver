@@ -6,15 +6,8 @@
 #include <sofa/component/controller/Controller.h> // Was BaseController.h
 #include <sofa/component/statecontainer/MechanicalObject.h>
 #include <sofa/type/Vec.h>
-#include "HapticDriver.h"
 
 #include <vector>
-
-struct HapticLogEntry {
-    double timestamp;
-    double forceNorm;
-    double penetration;
-};
 
 namespace sofa::component::controller
 {
@@ -55,6 +48,7 @@ public:
 
     SOFAHapticDevice();
     virtual ~SOFAHapticDevice();
+    void cleanup();
 
     void init() override;
     void reinit() override;
@@ -63,9 +57,6 @@ public:
     // It takes "const double" for the timestep (dt)
     //void onBeginAnimationStep(const double dt) override;
     void handleEvent(sofa::core::objectmodel::Event* event) override; 
-
-// private:
-//     std::vector<HapticLogEntry> m_logBuffer;
 };
 
 } // namespace

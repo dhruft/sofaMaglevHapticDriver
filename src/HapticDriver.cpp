@@ -5,6 +5,9 @@
 #include <cstdio>
 #include <cstring>
 #include "SOFAHapticDevice.h"
+#include <chrono>
+#include <fstream>
+#include <thread>
 
 extern "C" {
 
@@ -23,11 +26,23 @@ std::atomic<double> g_velX(0), g_velY(0), g_velZ(0);
 
 // Commands
 std::atomic<double> g_scale(1.0);
+std::atomic<double> g_userDamping(0.01);
 
 // Device State
 ml_device_handle_t device_hdl;
 ml_forces_t gravity = { 0, 0, 0, 0, 0, 0 };
 bool g_running = false;
+
+struct HapticLogEntry {
+    double timestamp; // Relative time in seconds
+    double rawForceNorm;
+    double dampedForceNorm;
+    double clampedForceNorm;
+};
+
+// Define the global buffer and a start timer
+std::vector<HapticLogEntry> g_logBuffer;
+std::chrono::time_point<std::chrono::high_resolution_clock> g_startTime;
 
 // --- HELPER: Clamp Forces ---
 double Clamp(double val, double max) {
@@ -43,69 +58,120 @@ int button_callback(ml_device_handle_t dev, ml_button_t butt) {
     return 0;
 }
 
-// Inside tick_callback
 int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     if (!g_running) return 0;
 
-    // 1. Get current physical position
+    // 1. Persistence for Differentiation
+    static double last_raw_x = 0, last_raw_y = 0, last_raw_z = 0;
+    static bool first_tick = true;
+
     double raw_x = pos_ptr->values[0];
     double raw_y = pos_ptr->values[1];
     double raw_z = pos_ptr->values[2];
+    double scale = g_scale.load();
 
     // Update global atomics for SOFA's handleEvent to see
-    g_posX.store(raw_x * g_scale.load());
-    g_posY.store(raw_y * g_scale.load());
-    g_posZ.store(raw_z * g_scale.load());
+    g_posX.store(raw_x * scale);
+    g_posY.store(raw_y * scale);
+    g_posZ.store(raw_z * scale);
 
     g_rotX.store(pos_ptr->values[3]);
     g_rotY.store(pos_ptr->values[4]);
     g_rotZ.store(pos_ptr->values[5]);
 
-    // 2. REACH INTO SOFA AND COMPUTE LCP FORCE
+    // 2. Local Velocity Calculation & Filtering
+    double vx = 0, vy = 0, vz = 0;
+    if (!first_tick) {
+        // Discrete differentiation (Delta_Pos * Frequency)
+        double raw_vx = (raw_x - last_raw_x) * 1000.0;
+        double raw_vy = (raw_y - last_raw_y) * 1000.0;
+        double raw_vz = (raw_z - last_raw_z) * 1000.0;
+
+        // Apply Deadband: Ignore micro-jitters below 10 micrometers
+        const double deadband = 0.00001; 
+        if (std::abs(raw_vx) < deadband) raw_vx = 0;
+        if (std::abs(raw_vy) < deadband) raw_vy = 0;
+        if (std::abs(raw_vz) < deadband) raw_vz = 0;
+
+        // Low-Pass Filter: alpha=0.1 means 10% new sample, 90% history
+        const double alpha = 0.1;
+        vx = (raw_vx * alpha) + (g_velX.load() * (1.0 - alpha));
+        vy = (raw_vy * alpha) + (g_velY.load() * (1.0 - alpha));
+        vz = (raw_vz * alpha) + (g_velZ.load() * (1.0 - alpha));
+        
+        g_velX.store(vx);
+        g_velY.store(vy);
+        g_velZ.store(vz);
+    }
+
+    last_raw_x = raw_x; last_raw_y = raw_y; last_raw_z = raw_z;
+    first_tick = false;
+
+    // 3. REACH INTO SOFA AND COMPUTE LCP FORCE
     double fx = 0, fy = 0, fz = 0;
     if (sofa::component::controller::SOFAHapticDevice::s_instance) {
-        // Call the mini-solver!
         sofa::component::controller::SOFAHapticDevice::s_instance->computeHapticForce(
-            raw_x, raw_y, raw_z, 
-            0, 0, 0, 0, 
+            raw_x*scale, raw_y*scale, raw_z*scale, 
+            0, 0, 0, 0,
             fx, fy, fz
         );
     }
+    fx = fx/g_scale.load(); fy = fy/g_scale.load(); fz = fz/g_scale.load();
 
-    ml_position_t despos = {0};
-    ml_gain_vec_t gains = {0};
+    // 4. Apply Local Damping (Viscous Friction)
+    // damping_val should be tuned (Start with 1.0 - 5.0)
+    double damping_val = g_userDamping.load(); 
 
-    // Apply gravity compensation feed-forward
-    for (int i=0; i<6; i++) {
-        gains.values[i].ff = gravity.values[i];
-    }
-    
+    double rawForceNorm = fx*fx + fy*fy + fz*fz;
+
+    fx -= (vx * damping_val);
+    fy -= (vy * damping_val);
+    fz -= (vz * damping_val);
+
+    double dampedForceNorm = fx*fx + fy*fy + fz*fz;
+
+    // 5. Prepare Hardware Commands
     fx = Clamp(fx, MAX_FORCE);
     fy = Clamp(fy, MAX_FORCE);
     fz = Clamp(fz, MAX_FORCE);
 
-    double k = STIFFNESS_MAX; // Use high stiffness for crisp force transmission
-    
+    double clampedForceNorm = fx*fx + fy*fy + fz*fz;
+
+    double k = STIFFNESS_MAX;
+    ml_position_t despos = {0};
+    ml_gain_vec_t gains = {0};
+
+    // Gravity Feed-forward
+    for (int i=0; i<6; i++) gains.values[i].ff = gravity.values[i];
+
+    // Axis Gains
     gains.values[0].p = k; gains.values[0].d = 30.0;
     gains.values[1].p = k; gains.values[1].d = 30.0;
-    gains.values[2].p = k; gains.values[2].d = 30.0; // Z often needs higher gains?
+    gains.values[2].p = k; gains.values[2].d = 30.0;
 
     // Offset position trick
     despos.values[0] = raw_x + (fx / k);
     despos.values[1] = raw_y + (fy / k);
     despos.values[2] = raw_z + (fz / k);
 
-    // Rotational Gains (Keep stiff to prevent spinning)
+    // Orientation holding
     for (int i=3; i<6; i++) {
         gains.values[i].p = 10.0;
         gains.values[i].d = 0.40;
     }
 
-    // 3. Apply the Damping locally at 1000Hz (much more stable!)
-    // [Calculate Velocity here as we did before]
-    // fx -= (vx * damping); ...
+    auto currentTime = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double> elapsed = currentTime - g_startTime;
 
-    // 4. Send to Device
+    // 2. Log the data at 1000xHz
+    HapticLogEntry entry;
+    entry.timestamp = elapsed.count();
+    entry.rawForceNorm = rawForceNorm;
+    entry.dampedForceNorm = dampedForceNorm;
+    entry.clampedForceNorm = clampedForceNorm;
+    
+    g_logBuffer.push_back(entry);
+
     ml_SetGainVecAxes(dev, ML_GAINSET_TYPE_NORMAL, gains);
     ml_SetDesiredPosition(dev, despos);
 
@@ -116,6 +182,12 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
 
 int StartHaptics() {
     if (g_running) return 1;
+
+    g_logBuffer.clear();
+    g_logBuffer.reserve(100000); // Reserve 100 seconds of data at 1000Hz
+    g_startTime = std::chrono::high_resolution_clock::now();
+    
+    g_running = true;
 
     // 1. Connect
     if (ml_Connect(&device_hdl, (char*)HOST_NAME) != ML_STATUS_OK) {
@@ -156,7 +228,27 @@ int StartHaptics() {
 
 int StopHaptics() {
     if (!g_running) return 1;
-    g_running = false; // Stop the custom 1000Hz loop logic
+
+    // 1. SIGNAL THREAD STOP
+    g_running = false; 
+
+    // 2. WAIT FOR LAST TICK
+    // Ensures tick_callback isn't currently writing to g_logBuffer
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    // 3. WRITE LOG TO DISK
+    // Using a hardcoded path for SSH reliability
+    std::ofstream outFile("haptic_log.csv");
+    if (outFile.is_open()) {
+        outFile << "Time,ForceNorm,dampedForceNorm,clampedForceNorm\n";
+        for (const auto& e : g_logBuffer) {
+            outFile << e.timestamp << "," << e.rawForceNorm << ","  << e.dampedForceNorm << "," << e.clampedForceNorm << "\n";
+        }
+        outFile.close();
+        printf("Log saved: %zu entries.\n", g_logBuffer.size());
+    } else {
+        printf("Failed to open haptic_log.csv for writing.\n");
+    }
 
     // 1. Stop the User Input
     ml_UnregisterCallbackButtonPressed(device_hdl);
@@ -251,6 +343,9 @@ void GetButtonState(int* b1, int* b2) {
     *b2 = g_btn2.load();
 }
 
+void SetDamping(double damping) {
+    g_userDamping.store(damping);
+}
 
 void SetScalingFactor(double scale) {
     g_scale.store(scale);
