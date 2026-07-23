@@ -61,6 +61,13 @@ public:
     /// contact is the tool. Optional: falls back to isSimulated() if left empty.
     void setToolModels(const std::vector<sofa::core::CollisionModel*>& models);
 
+    // Declaring ANY overload of these names in this class hides every base-class
+    // overload of the same name. The intersector template calls
+    // impl->testIntersection(Triangle&, Point&, ...) etc. on THIS type, so without
+    // these the base versions are invisible and it fails to compile.
+    using LocalMinDistance::testIntersection;
+    using LocalMinDistance::computeIntersection;
+
     /// Directional pruning at the BVH level. Without this the long reach defeats
     /// cube culling at every level and the descent degenerates towards brute force
     /// (measured: a 31 ms frame from traversal alone, with <3 contacts/frame
