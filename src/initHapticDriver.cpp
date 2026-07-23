@@ -1,6 +1,7 @@
 #include <sofa/core/ObjectFactory.h>
 #include "SOFAHapticDevice.h"
 #include "SubsteppedAnimationLoop.h"
+#include "VelocityBiasedDistance.h"
 
 using sofa::component::controller::SOFAHapticDevice;
 
@@ -25,6 +26,10 @@ extern "C" {
         int err2 = sofa::core::RegisterObject("FreeMotionAnimationLoop with physics substeps (anti-tunneling)")
             .add< sofa::component::animationloop::SubsteppedAnimationLoop >();
         printf("Registered SubsteppedAnimationLoop with ID: %d\n", err2);
+
+        int err3 = sofa::core::RegisterObject("LocalMinDistance that reaches further along the tool's travel direction")
+            .add< sofa::component::collision::detection::intersection::VelocityBiasedDistance >();
+        printf("Registered VelocityBiasedDistance with ID: %d\n", err3);
     }
 
     const char* getModuleName()

@@ -9,17 +9,20 @@ find_package(Sofa.Component.StateContainer REQUIRED)
 find_package(Sofa.Component.AnimationLoop REQUIRED)
 find_package(Sofa.Component.Constraint.Lagrangian.Solver REQUIRED)
 find_package(Sofa.Component.Collision.Geometry REQUIRED)
+find_package(Sofa.Component.Collision.Detection.Intersection REQUIRED)
 
 set(HEADER_FILES
     src/SOFAHapticDevice.h
     src/HapticDriver.h
     src/SubsteppedAnimationLoop.h
+    src/VelocityBiasedDistance.h
 )
 
 set(SOURCE_FILES
     src/SOFAHapticDevice.cpp
     src/HapticDriver.cpp
     src/SubsteppedAnimationLoop.cpp
+    src/VelocityBiasedDistance.cpp
     src/initHapticDriver.cpp
 )
 
@@ -42,6 +45,7 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
     Sofa.Component.AnimationLoop
     Sofa.Component.Constraint.Lagrangian.Solver
     Sofa.Component.Collision.Geometry
+    Sofa.Component.Collision.Detection.Intersection
 )
 
 # Include path so it finds HapticDriver.h

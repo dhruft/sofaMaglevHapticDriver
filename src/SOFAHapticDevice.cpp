@@ -5,6 +5,7 @@
 #include <sofa/simulation/Node.h> // Needed for SearchRoot
 #include <sofa/component/collision/geometry/TriangleModel.h>
 #include <sofa/core/collision/Intersection.h>
+#include "VelocityBiasedDistance.h"
 #include <sofa/geometry/Triangle.h>
 #include <algorithm>
 #include <chrono>
@@ -112,6 +113,12 @@ void SOFAHapticDevice::init()
         m_baseAlarm = 2.0 * d_sweepPenetration.getValue(); // fallback for diagnostics only
     d_currentAlarm.setValue(m_baseAlarm);
 
+    // If the scene uses VelocityBiasedDistance, we feed it the tool's travel each
+    // frame so its detection envelope can reach ahead. Null with stock LocalMinDistance.
+    m_velBias = dynamic_cast<sofa::component::collision::detection::intersection::VelocityBiasedDistance*>(m_intersection);
+    printf("[HapticDriver] velocity-biased detection: %s\n", m_velBias ? "ACTIVE" : "not in scene (stock LocalMinDistance)");
+    fflush(stdout);
+
     // Note: sweep origin source is resolved lazily in buildObstacleLists() (needs
     // the collision subtree constructed); diagnostics are printed there.
 }
@@ -149,6 +156,18 @@ void SOFAHapticDevice::buildObstacleLists()
     m_sweepState = l_sweepPoints.get();
     if (!m_sweepState && m_forceFeedback)
         m_forceFeedback->getContext()->get(m_sweepState, sofa::core::objectmodel::BaseContext::SearchDown);
+
+    // Tell the velocity-biased intersector which collision models are the tool, so
+    // its "is this obstacle ahead of me?" test knows which side of a contact is which.
+    if (m_velBias && m_sweepState)
+    {
+        std::vector<sofa::core::CollisionModel*> toolModels;
+        m_sweepState->getContext()->get<sofa::core::CollisionModel>(
+            &toolModels, sofa::core::objectmodel::BaseContext::Local);
+        m_velBias->setToolModels(toolModels);
+        printf("[HapticDriver] velocity-bias tool models: %zu\n", toolModels.size());
+        fflush(stdout);
+    }
 
     std::vector<TriangleModel3*> models;
     this->getContext()->get<TriangleModel3>(&models, sofa::core::objectmodel::BaseContext::SearchRoot);
@@ -424,6 +443,27 @@ void SOFAHapticDevice::updateLookAhead(const sofa::type::Vec3d& rawTarget)
     }
 }
 
+void SOFAHapticDevice::updateVelocityBias(const sofa::type::Vec3d& rawDelta)
+{
+    if (!m_velBias)
+        return;
+
+    const double len = rawDelta.norm();
+    if (len < 1e-9)
+    {
+        m_velBias->setTravel(sofa::type::Vec3(0, 0, 0), 0.0);
+        return;
+    }
+
+    // Reach ahead by what the device covered last frame. Motion is continuous at
+    // 100 Hz so that predicts this frame well; the margin covers acceleration,
+    // since under-reaching means tunneling while over-reaching only costs a few
+    // (inert) contacts. The component clamps this to its own reachAheadMax.
+    constexpr double accelMargin = 1.5;
+    m_velBias->setTravel(sofa::type::Vec3(rawDelta[0] / len, rawDelta[1] / len, rawDelta[2] / len),
+                         len * accelMargin);
+}
+
 void SOFAHapticDevice::computeHapticForce(
     double x, double y, double z,
     double u, double v, double w, double q,
@@ -473,8 +513,9 @@ void SOFAHapticDevice::handleEvent(sofa::core::objectmodel::Event* event) {
             {
                 m_penetrationOffset = sofa::type::Vec3d(0, 0, 0);
             }
-            // Set this step's alarmDistance BEFORE collision detection runs.
+            // Both of these must happen BEFORE collision detection runs this step.
             updateLookAhead(rawTarget);
+            updateVelocityBias(rawTarget - m_prevRawTarget);
         }
 
         // Write the ghost sunk just past the surface (activates the contact so SOFA

@@ -57,15 +57,20 @@ void VelocityBiasedDistance::setTravel(const sofa::type::Vec3& travelDir, SReal 
     m_travelDir = travelDir;
     m_reachAhead = std::max(SReal(0), std::min(reachAhead, SReal(d_reachAheadMax.getValue())));
 
+    m_peakReach = std::max(m_peakReach, m_reachAhead);
+
     if (d_reportStats.getValue())
     {
         // setTravel is called once per frame, so this is our frame boundary.
         if (++m_frames >= 100u)
         {
-            printf("[VelBias] reachAhead=%.2f (side %.2f)  contacts kept=%u dropped=%u over %u frames\n",
-                   m_reachAhead, d_alarmDistance.getValue(), m_kept, m_dropped, m_frames);
+            printf("[VelBias] peakReach=%.2f (side %.2f)  contacts kept=%u dropped=%u  cubeTests=%u pruned=%u  over %u frames\n",
+                   m_peakReach, d_alarmDistance.getValue(), m_kept, m_dropped,
+                   m_cubeTests, m_cubePruned, m_frames);
             fflush(stdout);
             m_kept = m_dropped = m_frames = 0;
+            m_cubeTests = m_cubePruned = 0;
+            m_peakReach = 0;
         }
     }
 }
@@ -85,6 +90,20 @@ bool VelocityBiasedDistance::isToolModel(sofa::core::CollisionModel* m) const
     return m->isSimulated();
 }
 
+bool VelocityBiasedDistance::boxesWithin(collision::geometry::Cube& a, collision::geometry::Cube& b, SReal dist)
+{
+    const auto& minA = a.minVect();
+    const auto& maxA = a.maxVect();
+    const auto& minB = b.minVect();
+    const auto& maxB = b.maxVect();
+    const SReal d = dist + a.getProximity() + b.getProximity();
+
+    for (int i = 0; i < 3; ++i)
+        if (minA[i] > maxB[i] + d || minB[i] > maxA[i] + d)
+            return false;
+    return true;
+}
+
 void VelocityBiasedDistance::filterNew(OutputVector* contacts, std::size_t before)
 {
     if (!contacts)
@@ -99,7 +118,8 @@ void VelocityBiasedDistance::filterNew(OutputVector* contacts, std::size_t befor
         return;
     }
 
-    const SReal cosCone = std::cos(d_coneAngle.getValue() * M_PI / 180.0);
+    constexpr double degToRad = 3.14159265358979323846 / 180.0;
+    const SReal cosCone = std::cos(d_coneAngle.getValue() * degToRad);
 
     for (std::size_t i = before; i < contacts->size(); )
     {
@@ -125,7 +145,11 @@ void VelocityBiasedDistance::filterNew(OutputVector* contacts, std::size_t befor
 
             if (t0 == t1)
             {
-                keep = true; // can't tell which side is the tool -- don't guess
+                // Neither side is the tool (obstacle vs obstacle, e.g. sphere vs
+                // floor) -- the extended reach exists for the tool alone, so these
+                // get the near-field envelope only. Without this they inherit the
+                // long alarm and flood the LCP.
+                keep = false;
             }
             else
             {
@@ -146,6 +170,74 @@ void VelocityBiasedDistance::filterNew(OutputVector* contacts, std::size_t befor
             contacts->erase(contacts->begin() + i);
         }
     }
+}
+
+bool VelocityBiasedDistance::testIntersection(collision::geometry::Cube& c1, collision::geometry::Cube& c2,
+                                              const core::collision::Intersection* ci)
+{
+    // Cheapest rejection first: even with the long reach, does the parent say no?
+    if (!LocalMinDistance::testIntersection(c1, c2, ci))
+        return false;
+
+    const SReal side = d_alarmDistance.getValue();
+    if (m_reachAhead <= side || m_travelDir.norm2() < 1e-12)
+        return true; // extended reach inactive: parent's answer stands
+
+    ++m_cubeTests;
+
+    // Which side of this pair is the tool? Cubes are the bounding hierarchy above
+    // the real models, so compare the leaf model at the end of each chain.
+    auto* leaf1 = c1.getCollisionModel() ? c1.getCollisionModel()->getLast() : nullptr;
+    auto* leaf2 = c2.getCollisionModel() ? c2.getCollisionModel()->getLast() : nullptr;
+    const bool t1 = isToolModel(leaf1);
+    const bool t2 = isToolModel(leaf2);
+    if (t1 == t2)
+    {
+        // Not a tool-vs-obstacle pair: the long reach isn't for them, so admit only
+        // what the ordinary envelope would have.
+        const bool ok = boxesWithin(c1, c2, side);
+        if (!ok) ++m_cubePruned;
+        return ok;
+    }
+
+    // Always keep anything the near-field envelope would have accepted.
+    if (boxesWithin(c1, c2, side))
+        return true;
+
+    const collision::geometry::Cube& tool = t1 ? c1 : c2;
+    const collision::geometry::Cube& obst = t1 ? c2 : c1;
+
+    const sofa::type::Vec3 toolCentre = (tool.minVect() + tool.maxVect()) * 0.5;
+    const sofa::type::Vec3 obstMin = obst.minVect();
+    const sofa::type::Vec3 obstMax = obst.maxVect();
+
+    // Closest point of the obstacle box to the tool, and the box's angular size.
+    sofa::type::Vec3 closest;
+    for (int i = 0; i < 3; ++i)
+        closest[i] = std::max(obstMin[i], std::min(toolCentre[i], obstMax[i]));
+
+    const sofa::type::Vec3 toObstacle = closest - toolCentre;
+    const SReal dist = toObstacle.norm();
+    if (dist < 1e-9)
+        return true;
+    if (dist > m_reachAhead)
+    {
+        ++m_cubePruned;
+        return false;
+    }
+
+    // Widen the cone by the box's angular radius so a box that is only PARTLY
+    // ahead is still admitted -- this keeps the prune conservative near the root
+    // of the tree, where boxes are large, and tightens as we descend.
+    const SReal boxRadius = (obstMax - obstMin).norm() * 0.5;
+    constexpr double degToRad = 3.14159265358979323846 / 180.0;
+    const SReal slack = std::asin(std::min(SReal(1), boxRadius / dist));
+    const SReal cosNeeded = std::cos(std::min(3.14159265358979323846,
+                                              d_coneAngle.getValue() * degToRad + slack));
+
+    const bool ahead = sofa::type::dot(m_travelDir, toObstacle / dist) >= cosNeeded;
+    if (!ahead) ++m_cubePruned;
+    return ahead;
 }
 
 // Each override: let the parent do the geometry, then prune what it produced.

@@ -19,6 +19,7 @@ namespace sofa::component::collision::geometry
     template<class DataTypes> class TriangleCollisionModel;
 }
 namespace sofa::core::collision { class Intersection; }
+namespace sofa::component::collision::detection::intersection { class VelocityBiasedDistance; }
 
 namespace sofa::component::controller
 {
@@ -128,6 +129,12 @@ private:
     bool m_alarmInflated = false;   // currently overriding alarmDistance (restore on stop/toggle)
 
     void updateLookAhead(const sofa::type::Vec3d& rawTarget);
+
+    // Velocity-biased detection: push this frame's travel to the intersection
+    // component so it can reach ahead of the tool. Resolved in init(); null if the
+    // scene uses stock LocalMinDistance.
+    sofa::component::collision::detection::intersection::VelocityBiasedDistance* m_velBias = nullptr;
+    void updateVelocityBias(const sofa::type::Vec3d& rawDelta);
 
     void buildObstacleLists();
     void gatherSweepOrigins(std::vector<sofa::type::Vec3d>& origins);
