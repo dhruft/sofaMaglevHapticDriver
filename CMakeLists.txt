@@ -1,0 +1,53 @@
+cmake_minimum_required(VERSION 3.22)
+project(HapticDriver)
+
+find_package(Sofa.Core REQUIRED)
+find_package(Sofa.Simulation.Core REQUIRED)
+find_package(Sofa.Component.Controller REQUIRED)
+find_package(Sofa.Component.Haptics REQUIRED)
+find_package(Sofa.Component.StateContainer REQUIRED)
+find_package(Sofa.Component.AnimationLoop REQUIRED)
+find_package(Sofa.Component.Constraint.Lagrangian.Solver REQUIRED)
+find_package(Sofa.Component.Collision.Geometry REQUIRED)
+
+set(HEADER_FILES
+    src/SOFAHapticDevice.h
+    src/HapticDriver.h
+    src/SubsteppedAnimationLoop.h
+)
+
+set(SOURCE_FILES
+    src/SOFAHapticDevice.cpp
+    src/HapticDriver.cpp
+    src/SubsteppedAnimationLoop.cpp
+    src/initHapticDriver.cpp
+)
+
+add_library(mlhi_api STATIC IMPORTED GLOBAL)
+set_target_properties(mlhi_api PROPERTIES
+    IMPORTED_LOCATION "${CMAKE_CURRENT_SOURCE_DIR}/lib/libmlhi_api_linux.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    INTERFACE_LINK_LIBRARIES "pthread;rt"
+)
+
+add_library(${PROJECT_NAME} SHARED ${SOURCE_FILES} ${HEADER_FILES})
+
+target_link_libraries(${PROJECT_NAME} PUBLIC
+    Sofa.Core
+    Sofa.Simulation.Core
+    Sofa.Component.Controller
+    mlhi_api
+    Sofa.Component.Haptics
+    Sofa.Component.StateContainer
+    Sofa.Component.AnimationLoop
+    Sofa.Component.Constraint.Lagrangian.Solver
+    Sofa.Component.Collision.Geometry
+)
+
+# Include path so it finds HapticDriver.h
+target_include_directories(${PROJECT_NAME} PUBLIC src)
+
+# Install rules
+install(TARGETS ${PROJECT_NAME}
+        LIBRARY DESTINATION lib
+        RUNTIME DESTINATION bin)

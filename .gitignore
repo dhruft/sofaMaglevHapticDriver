@@ -5,12 +5,14 @@
 *.so
 *.dylib
 *.dll
-CMakeLists.txt
 
 # Build Directories
 build/
 bin/
-lib/
+
+# Build outputs, but keep the vendored MLHI static library (needed to link).
+lib/*
+!lib/libmlhi_api_linux.a
 
 # IDE settings (VS Code, CLion, etc.)
 .vscode/
