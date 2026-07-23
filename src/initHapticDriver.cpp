@@ -1,5 +1,6 @@
 #include <sofa/core/ObjectFactory.h>
 #include "SOFAHapticDevice.h"
+#include "SubsteppedAnimationLoop.h"
 
 using sofa::component::controller::SOFAHapticDevice;
 
@@ -20,6 +21,10 @@ extern "C" {
             
         // Just to be sure, print if it worked (err is usually the class ID)
         printf("Registered SOFAHapticDevice with ID: %d\n", err);
+
+        int err2 = sofa::core::RegisterObject("FreeMotionAnimationLoop with physics substeps (anti-tunneling)")
+            .add< sofa::component::animationloop::SubsteppedAnimationLoop >();
+        printf("Registered SubsteppedAnimationLoop with ID: %d\n", err2);
     }
 
     const char* getModuleName()
