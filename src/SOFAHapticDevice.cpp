@@ -41,7 +41,7 @@ SOFAHapticDevice::SOFAHapticDevice()
     , d_scale(initData(&d_scale, 1.0, "scale", "Motion scaling factor"))
     , d_angleScale(initData(&d_angleScale, 5.0, "angleScale", "Rotation scaling factor: virtual rotation = device rotation * angleScale (device travel is only ~+-5 deg)"))
     , d_positionOffset(initData(&d_positionOffset, sofa::type::Vec3d(0,0,0), "positionOffset", "Offset added to device position in SOFA coordinates"))
-    , d_dampingForce(initData(&d_dampingForce, 0.0001, "damping", "DEPRECATED, unused: damping is the controller's servo D-gain (contact-gated in the tick)"))
+    , d_dampingForce(initData(&d_dampingForce, 0.0001, "damping", "Default damping applied to the force feedback"))
     , l_forceFeedback(initLink("forceFeedBack", "Link to the LCPForceFeedback component"))
     , d_enableSweep(initData(&d_enableSweep, true, "enableSweep", "Clamp ghost motion against obstacles to prevent tunneling on fast strokes"))
     , d_frontFaceOnly(initData(&d_frontFaceOnly, true, "frontFaceOnly", "Only block front-facing surfaces so the tool is never trapped inside; needs consistent mesh winding"))
@@ -100,6 +100,7 @@ void SOFAHapticDevice::init()
 
     StartHaptics();
     SetScalingFactor(d_scale.getValue());
+    SetDamping(d_dampingForce.getValue());
 
     if (l_forceFeedback.empty())
     {

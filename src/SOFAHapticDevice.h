@@ -58,7 +58,7 @@ public:
     Data<sofa::type::Vec3d> d_positionOffset;
     Data<double> d_k;
     Data<double> d_d;
-    Data<double> d_dampingForce;    ///< DEPRECATED, unused: damping is the controller's servo D-gain
+    Data<double> d_dampingForce;    ///< software damping applied to the force feedback (original behavior)
     sofa::core::objectmodel::SingleLink<SOFAHapticDevice, sofa::component::haptics::ForceFeedback,sofa::core::objectmodel::BaseContext::SearchRoot> l_forceFeedback;
 
     // --- Swept-ghost anti-tunneling ---

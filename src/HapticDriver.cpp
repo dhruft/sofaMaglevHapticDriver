@@ -15,13 +15,7 @@ extern "C" {
 const char* HOST_NAME = "192.168.0.2";
 const double DEVICE_RADIUS = 0.012; // 12mm workspace
 const double MAX_FORCE = 8.0;       // Safety clamp (Newtons)
-const double STIFFNESS_MAX = 4000.0; // Contact stiffness for force rendering (N/m)
-const double DAMPING_TRANS = 30.0;   // Servo D-gain on loaded translational axes (Ns/m)
-const double MAX_TORQUE = 1.0;       // Safety clamp (Nm); caps desrot offset at MAX_TORQUE/K_ROT
-const double K_ROT = 50.0;           // Contact stiffness for torque rendering (Nm/rad)
-const double D_ROT = 0.6;            // Servo D-gain on loaded rotational axes (Nms/rad, bunny's contact value)
-const double P_ROT_FREE = 10.0;      // Free-space rotational servo (tracks the handle -> hold pose)
-const double D_ROT_FREE = 0.40;      //   with light damping only
+const double STIFFNESS_MAX = 4000.0; // Max stiffness for force rendering
 
 // --- SHARED MEMORY (Thread Safe) ---
 std::atomic<double> g_posX(0), g_posY(0), g_posZ(0);
@@ -32,6 +26,7 @@ std::atomic<double> g_velX(0), g_velY(0), g_velZ(0);
 
 // Commands
 std::atomic<double> g_scale(1.0);
+std::atomic<double> g_userDamping(0.01);
 
 // Device State
 ml_device_handle_t device_hdl;
@@ -41,8 +36,8 @@ bool g_running = false;
 struct HapticLogEntry {
     double timestamp; // Relative time in seconds
     double rawForceNorm;
+    double dampedForceNorm;
     double clampedForceNorm;
-    double clampedTorqueNorm;
 };
 
 // Define the global buffer and a start timer
@@ -131,9 +126,10 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     last_raw_x = raw_x; last_raw_y = raw_y; last_raw_z = raw_z;
     first_tick = false;
 
-    // 3. REACH INTO SOFA AND COMPUTE THE LCP WRENCH (force + torque).
-    // Raw device values in, device-unit N / Nm out: scale, positionOffset and
-    // angleScale are applied inside computeHapticWrench (single convention).
+    // 3. REACH INTO SOFA AND COMPUTE LCP FORCE
+    // (via the wrench path: scale, positionOffset and angleScale are applied
+    // inside computeHapticWrench. Torques come back too but are NOT rendered --
+    // device-side rendering is the original, proven always-on servo below.)
     double fx = 0, fy = 0, fz = 0;
     double tx = 0, ty = 0, tz = 0;
     if (sofa::component::controller::SOFAHapticDevice::s_instance) {
@@ -145,20 +141,23 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
         );
     }
 
+    // 4. Apply Local Damping (Viscous Friction)
+    double damping_val = g_userDamping.load();
+
     double rawForceNorm = fx*fx + fy*fy + fz*fz;
 
-    // 4. Safety clamps. No software damping: dissipation is the controller's own
-    // servo D-gain, enabled below only on loaded axes (bunny does exactly this --
-    // its only damping is the on-box D term, and only where a force exists).
+    fx -= (vx * damping_val);
+    fy -= (vy * damping_val);
+    fz -= (vz * damping_val);
+
+    double dampedForceNorm = fx*fx + fy*fy + fz*fz;
+
+    // 5. Prepare Hardware Commands
     fx = Clamp(fx, MAX_FORCE);
     fy = Clamp(fy, MAX_FORCE);
     fz = Clamp(fz, MAX_FORCE);
-    tx = Clamp(tx, MAX_TORQUE);
-    ty = Clamp(ty, MAX_TORQUE);
-    tz = Clamp(tz, MAX_TORQUE);
 
     double clampedForceNorm = fx*fx + fy*fy + fz*fz;
-    double clampedTorqueNorm = tx*tx + ty*ty + tz*tz;
 
     double k = STIFFNESS_MAX;
     ml_position_t despos = {0};
@@ -167,31 +166,22 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     // Gravity Feed-forward
     for (int i=0; i<6; i++) gains.values[i].ff = gravity.values[i];
 
-    // 5. Translational axes: per-axis contact gating (bunny pattern).
-    // Free axes get p=0,d=0 -> the flotor floats fully transparent; loaded axes
-    // get the stiff servo, and despos = pos + F/k renders the force. LCP force is
-    // exactly 0 with no active constraints, so the epsilon separates free space.
-    const double rawPos[3] = { raw_x, raw_y, raw_z };
-    const double fAxis[3]  = { fx, fy, fz };
-    for (int i = 0; i < 3; i++) {
-        const bool loaded = std::abs(fAxis[i]) > 1e-9;
-        gains.values[i].p = loaded ? k : 0.0;
-        gains.values[i].d = loaded ? DAMPING_TRANS : 0.0;
-        despos.values[i]  = rawPos[i] + (fAxis[i] / k);
-    }
+    // Axis Gains (always-on servo: the P-term tracking lag + d=30 also carry the
+    // 1 N mass bias and keep the flotor stable when released -- do NOT gate these
+    // to zero in free space: gravity ff is open-loop and cannot hold the flotor)
+    gains.values[0].p = k; gains.values[0].d = 30.0;
+    gains.values[1].p = k; gains.values[1].d = 30.0;
+    gains.values[2].p = k; gains.values[2].d = 30.0;
 
-    // 6. Rotational axes: same despos trick for torque (bunny's balancef mechanism).
-    // Free: despos tracks the handle -> no net spring torque, only damping, so the
-    // tool HOLDS whatever orientation you leave it at. Loaded: stiff servo renders
-    // tau via the desired-rotation offset (max offset = MAX_TORQUE/K_ROT = 0.02 rad,
-    // well inside the flotor's rotational travel).
-    const double rawRot[3] = { pos_ptr->values[3], pos_ptr->values[4], pos_ptr->values[5] };
-    const double tAxis[3]  = { tx, ty, tz };
-    for (int i = 0; i < 3; i++) {
-        const bool loaded = std::abs(tAxis[i]) > 1e-9;
-        gains.values[3+i].p = loaded ? K_ROT : P_ROT_FREE;
-        gains.values[3+i].d = loaded ? D_ROT : D_ROT_FREE;
-        despos.values[3+i]  = rawRot[i] + (tAxis[i] / gains.values[3+i].p);
+    // Offset position trick
+    despos.values[0] = raw_x + (fx / k);
+    despos.values[1] = raw_y + (fy / k);
+    despos.values[2] = raw_z + (fz / k);
+
+    // Orientation holding
+    for (int i=3; i<6; i++) {
+        gains.values[i].p = 10.0;
+        gains.values[i].d = 0.40;
     }
 
     auto currentTime = std::chrono::high_resolution_clock::now();
@@ -201,8 +191,8 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     HapticLogEntry entry;
     entry.timestamp = elapsed.count();
     entry.rawForceNorm = rawForceNorm;
+    entry.dampedForceNorm = dampedForceNorm;
     entry.clampedForceNorm = clampedForceNorm;
-    entry.clampedTorqueNorm = clampedTorqueNorm;
 
     g_logBuffer.push_back(entry);
 
@@ -243,62 +233,20 @@ int StartHaptics() {
     ml_SetBoundaryRadius(device_hdl, DEVICE_RADIUS);
 
     // 4. Gravity Calibration
-    // NOTE: bunny subtracts 1 N from Z for "mass sensation", but it can afford to:
-    // its flotor rests against stiff constrained walls. With contact-gated gains
-    // (free space p=0, d=0) the feed-forward is the main thing holding the flotor,
-    // so it must cancel gravity as exactly as possible (the constraint walls in 4c
-    // are the backstop for the residual error).
+    // In bunny.cpp, they subtract 1 from Z to add mass sensation. The always-on
+    // p=4000/d=30 servo (tracking despos) carries this 1 N bias -- it is safe
+    // ONLY because those gains are never zeroed.
     if (ml_FindGravity(device_hdl, &gravity) != ML_STATUS_OK) {
-        printf("[HapticDriver] ml_FindGravity FAILED - no gravity ff; flotor will rest on the constraint walls\n");
-        memset(&gravity, 0, sizeof(gravity));
+        printf("[HapticDriver] ml_FindGravity FAILED - gravity ff will be wrong\n");
     } else {
         printf("[HapticDriver] gravity ff: (%.3f %.3f %.3f | %.3f %.3f %.3f)\n",
                gravity.values[0], gravity.values[1], gravity.values[2],
                gravity.values[3], gravity.values[4], gravity.values[5]);
     }
     fflush(stdout);
+    gravity.values[2] -= 1.0;
     ml_SetGravity(device_hdl, gravity);
     ml_DefyGravity(device_hdl);
-
-    // 4b. Boundary gainset: how the 12 mm sphere catches the flotor. The boundary
-    // force is ADDED to the NORMAL gainset (see API), and with free-space gains at
-    // zero this is the only backstop -- controller defaults are underdamped and
-    // clatter. Values are bunny's constrained-wall gains (firm + heavily damped).
-    // ff stays 0 here: gravity ff already lives in the NORMAL gainset.
-    ml_gain_vec_t boundary_gains = {0};
-    boundary_gains.values[0].p = 12500; boundary_gains.values[0].d = 58;
-    boundary_gains.values[1].p = 12500; boundary_gains.values[1].d = 58;
-    boundary_gains.values[2].p = 15000; boundary_gains.values[2].d = 60;
-    boundary_gains.values[3].p = 50;    boundary_gains.values[3].d = 0.15;
-    boundary_gains.values[4].p = 50;    boundary_gains.values[4].d = 0.15;
-    boundary_gains.values[5].p = 15;    boundary_gains.values[5].d = 0.15;
-    ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_BOUNDARY, boundary_gains);
-
-    // 4c. Constraint walls (bunny's ACTUAL launch stabilizer). Gravity ff is
-    // open-loop: FindGravity calibrates at the center pose, and the coil force
-    // constants change as the flotor moves, so ff alone cannot hold it -- with
-    // free-space gains at zero any drift runs away, the flotor falls out of
-    // sensing range and force feedback dies. Bunny never relies on the ff: it
-    // constrains ALL SIX axes to a box with stiff, heavily damped CONSTRAINED
-    // gains and lets the flotor rest against those walls whenever it isn't held
-    // (bunny.cpp:1544-1560). Do the same: +-10 mm translation (inside the 12 mm
-    // sphere and the sensor range) and +-5 deg rotation (keeps the attitude near
-    // nominal so levitation stays healthy even with hold-pose rotation).
-    ml_gain_vec_t constrained_gains = {0};
-    constrained_gains.values[0].p = 12500; constrained_gains.values[0].d = 58;
-    constrained_gains.values[1].p = 12500; constrained_gains.values[1].d = 58;
-    constrained_gains.values[2].p = 15000; constrained_gains.values[2].d = 60;
-    constrained_gains.values[3].p = 50;    constrained_gains.values[3].d = 0.15;
-    constrained_gains.values[4].p = 50;    constrained_gains.values[4].d = 0.15;
-    constrained_gains.values[5].p = 15;    constrained_gains.values[5].d = 0.15;
-    ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_CONSTRAINED, constrained_gains);
-
-    const float TRANS_LIMIT = 0.010f;        // m, just inside boundary/sensor range
-    const float ROT_LIMIT   = 0.0872664626f; // 5 deg, bunny's AXIS_SIZE
-    for (int i = 0; i < 3; i++)
-        ml_ConstrainAxis(device_hdl, (ml_axis_index_t)i, -TRANS_LIMIT, TRANS_LIMIT);
-    for (int i = 3; i < 6; i++)
-        ml_ConstrainAxis(device_hdl, (ml_axis_index_t)i, -ROT_LIMIT, ROT_LIMIT);
 
     // 5. Start Loop (g_running must be set before the tick is registered)
     g_running = true;
@@ -327,9 +275,9 @@ int StopHaptics() {
     // Using a hardcoded path for SSH reliability
     std::ofstream outFile("haptic_log.csv");
     if (outFile.is_open()) {
-        outFile << "Time,ForceNorm,clampedForceNorm,clampedTorqueNorm\n";
+        outFile << "Time,ForceNorm,dampedForceNorm,clampedForceNorm\n";
         for (const auto& e : g_logBuffer) {
-            outFile << e.timestamp << "," << e.rawForceNorm << ","  << e.clampedForceNorm << "," << e.clampedTorqueNorm << "\n";
+            outFile << e.timestamp << "," << e.rawForceNorm << ","  << e.dampedForceNorm << "," << e.clampedForceNorm << "\n";
         }
         outFile.close();
         printf("Log saved: %zu entries.\n", g_logBuffer.size());
@@ -429,6 +377,10 @@ void GetOrientation(double* rx, double* ry, double* rz) {
 void GetButtonState(int* b1, int* b2) {
     *b1 = g_btn1.load();
     *b2 = g_btn2.load();
+}
+
+void SetDamping(double damping) {
+    g_userDamping.store(damping);
 }
 
 void SetScalingFactor(double scale) {
