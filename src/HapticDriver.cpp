@@ -15,18 +15,23 @@ extern "C" {
 const char* HOST_NAME = "192.168.0.2";
 const double DEVICE_RADIUS = 0.012; // 12mm workspace
 const double MAX_FORCE = 8.0;       // Safety clamp (Newtons)
-const double STIFFNESS_MAX = 4000.0; // Max stiffness for force rendering
+const double STIFFNESS_MAX = 4000.0; // Contact stiffness for force rendering (N/m)
+const double DAMPING_TRANS = 30.0;   // Servo D-gain on loaded translational axes (Ns/m)
+const double MAX_TORQUE = 1.0;       // Safety clamp (Nm); caps desrot offset at MAX_TORQUE/K_ROT
+const double K_ROT = 50.0;           // Contact stiffness for torque rendering (Nm/rad)
+const double D_ROT = 0.6;            // Servo D-gain on loaded rotational axes (Nms/rad, bunny's contact value)
+const double P_ROT_FREE = 10.0;      // Free-space rotational servo (tracks the handle -> hold pose)
+const double D_ROT_FREE = 0.40;      //   with light damping only
 
 // --- SHARED MEMORY (Thread Safe) ---
 std::atomic<double> g_posX(0), g_posY(0), g_posZ(0);
 std::atomic<double> g_rotX(0), g_rotY(0), g_rotZ(0);
 std::atomic<int>    g_btn1(0), g_btn2(0);
 // --- ADDED VELOCITY ATOMICS ---
-std::atomic<double> g_velX(0), g_velY(0), g_velZ(0); 
+std::atomic<double> g_velX(0), g_velY(0), g_velZ(0);
 
 // Commands
 std::atomic<double> g_scale(1.0);
-std::atomic<double> g_userDamping(0.01);
 
 // Device State
 ml_device_handle_t device_hdl;
@@ -36,8 +41,8 @@ bool g_running = false;
 struct HapticLogEntry {
     double timestamp; // Relative time in seconds
     double rawForceNorm;
-    double dampedForceNorm;
     double clampedForceNorm;
+    double clampedTorqueNorm;
 };
 
 // Define the global buffer and a start timer
@@ -107,35 +112,34 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     last_raw_x = raw_x; last_raw_y = raw_y; last_raw_z = raw_z;
     first_tick = false;
 
-    // 3. REACH INTO SOFA AND COMPUTE LCP FORCE
+    // 3. REACH INTO SOFA AND COMPUTE THE LCP WRENCH (force + torque).
+    // Raw device values in, device-unit N / Nm out: scale, positionOffset and
+    // angleScale are applied inside computeHapticWrench (single convention).
     double fx = 0, fy = 0, fz = 0;
+    double tx = 0, ty = 0, tz = 0;
     if (sofa::component::controller::SOFAHapticDevice::s_instance) {
-        sofa::component::controller::SOFAHapticDevice::s_instance->computeHapticForce(
-            raw_x*scale, raw_y*scale, raw_z*scale, 
-            0, 0, 0, 0,
-            fx, fy, fz
+        sofa::component::controller::SOFAHapticDevice::s_instance->computeHapticWrench(
+            raw_x, raw_y, raw_z,
+            pos_ptr->values[3], pos_ptr->values[4], pos_ptr->values[5],
+            fx, fy, fz,
+            tx, ty, tz
         );
     }
-    fx = fx/g_scale.load(); fy = fy/g_scale.load(); fz = fz/g_scale.load();
-
-    // 4. Apply Local Damping (Viscous Friction)
-    // damping_val should be tuned (Start with 1.0 - 5.0)
-    double damping_val = g_userDamping.load(); 
 
     double rawForceNorm = fx*fx + fy*fy + fz*fz;
 
-    fx -= (vx * damping_val);
-    fy -= (vy * damping_val);
-    fz -= (vz * damping_val);
-
-    double dampedForceNorm = fx*fx + fy*fy + fz*fz;
-
-    // 5. Prepare Hardware Commands
+    // 4. Safety clamps. No software damping: dissipation is the controller's own
+    // servo D-gain, enabled below only on loaded axes (bunny does exactly this --
+    // its only damping is the on-box D term, and only where a force exists).
     fx = Clamp(fx, MAX_FORCE);
     fy = Clamp(fy, MAX_FORCE);
     fz = Clamp(fz, MAX_FORCE);
+    tx = Clamp(tx, MAX_TORQUE);
+    ty = Clamp(ty, MAX_TORQUE);
+    tz = Clamp(tz, MAX_TORQUE);
 
     double clampedForceNorm = fx*fx + fy*fy + fz*fz;
+    double clampedTorqueNorm = tx*tx + ty*ty + tz*tz;
 
     double k = STIFFNESS_MAX;
     ml_position_t despos = {0};
@@ -144,20 +148,31 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     // Gravity Feed-forward
     for (int i=0; i<6; i++) gains.values[i].ff = gravity.values[i];
 
-    // Axis Gains
-    gains.values[0].p = k; gains.values[0].d = 30.0;
-    gains.values[1].p = k; gains.values[1].d = 30.0;
-    gains.values[2].p = k; gains.values[2].d = 30.0;
+    // 5. Translational axes: per-axis contact gating (bunny pattern).
+    // Free axes get p=0,d=0 -> the flotor floats fully transparent; loaded axes
+    // get the stiff servo, and despos = pos + F/k renders the force. LCP force is
+    // exactly 0 with no active constraints, so the epsilon separates free space.
+    const double rawPos[3] = { raw_x, raw_y, raw_z };
+    const double fAxis[3]  = { fx, fy, fz };
+    for (int i = 0; i < 3; i++) {
+        const bool loaded = std::abs(fAxis[i]) > 1e-9;
+        gains.values[i].p = loaded ? k : 0.0;
+        gains.values[i].d = loaded ? DAMPING_TRANS : 0.0;
+        despos.values[i]  = rawPos[i] + (fAxis[i] / k);
+    }
 
-    // Offset position trick
-    despos.values[0] = raw_x + (fx / k);
-    despos.values[1] = raw_y + (fy / k);
-    despos.values[2] = raw_z + (fz / k);
-
-    // Orientation holding
-    for (int i=3; i<6; i++) {
-        gains.values[i].p = 10.0;
-        gains.values[i].d = 0.40;
+    // 6. Rotational axes: same despos trick for torque (bunny's balancef mechanism).
+    // Free: despos tracks the handle -> no net spring torque, only damping, so the
+    // tool HOLDS whatever orientation you leave it at. Loaded: stiff servo renders
+    // tau via the desired-rotation offset (max offset = MAX_TORQUE/K_ROT = 0.02 rad,
+    // well inside the flotor's rotational travel).
+    const double rawRot[3] = { pos_ptr->values[3], pos_ptr->values[4], pos_ptr->values[5] };
+    const double tAxis[3]  = { tx, ty, tz };
+    for (int i = 0; i < 3; i++) {
+        const bool loaded = std::abs(tAxis[i]) > 1e-9;
+        gains.values[3+i].p = loaded ? K_ROT : P_ROT_FREE;
+        gains.values[3+i].d = loaded ? D_ROT : D_ROT_FREE;
+        despos.values[3+i]  = rawRot[i] + (tAxis[i] / gains.values[3+i].p);
     }
 
     auto currentTime = std::chrono::high_resolution_clock::now();
@@ -167,9 +182,9 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     HapticLogEntry entry;
     entry.timestamp = elapsed.count();
     entry.rawForceNorm = rawForceNorm;
-    entry.dampedForceNorm = dampedForceNorm;
     entry.clampedForceNorm = clampedForceNorm;
-    
+    entry.clampedTorqueNorm = clampedTorqueNorm;
+
     g_logBuffer.push_back(entry);
 
     ml_SetGainVecAxes(dev, ML_GAINSET_TYPE_NORMAL, gains);
@@ -186,8 +201,9 @@ int StartHaptics() {
     g_logBuffer.clear();
     g_logBuffer.reserve(100000); // Reserve 100 seconds of data at 1000Hz
     g_startTime = std::chrono::high_resolution_clock::now();
-    
-    g_running = true;
+
+    // NOTE: g_running is only set after a successful takeoff, so a failed
+    // connect/takeoff leaves the driver stopped and a retry actually retries.
 
     // 1. Connect
     if (ml_Connect(&device_hdl, (char*)HOST_NAME) != ML_STATUS_OK) {
@@ -213,7 +229,7 @@ int StartHaptics() {
     ml_SetGravity(device_hdl, gravity);
     ml_DefyGravity(device_hdl);
 
-    // 5. Start Loop
+    // 5. Start Loop (g_running must be set before the tick is registered)
     g_running = true;
     ml_RegisterCallbackTick(device_hdl, tick_callback);
 
@@ -240,9 +256,9 @@ int StopHaptics() {
     // Using a hardcoded path for SSH reliability
     std::ofstream outFile("haptic_log.csv");
     if (outFile.is_open()) {
-        outFile << "Time,ForceNorm,dampedForceNorm,clampedForceNorm\n";
+        outFile << "Time,ForceNorm,clampedForceNorm,clampedTorqueNorm\n";
         for (const auto& e : g_logBuffer) {
-            outFile << e.timestamp << "," << e.rawForceNorm << ","  << e.dampedForceNorm << "," << e.clampedForceNorm << "\n";
+            outFile << e.timestamp << "," << e.rawForceNorm << ","  << e.clampedForceNorm << "," << e.clampedTorqueNorm << "\n";
         }
         outFile.close();
         printf("Log saved: %zu entries.\n", g_logBuffer.size());
@@ -341,10 +357,6 @@ void GetOrientation(double* rx, double* ry, double* rz) {
 void GetButtonState(int* b1, int* b2) {
     *b1 = g_btn1.load();
     *b2 = g_btn2.load();
-}
-
-void SetDamping(double damping) {
-    g_userDamping.store(damping);
 }
 
 void SetScalingFactor(double scale) {

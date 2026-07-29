@@ -37,5 +37,4 @@ extern "C" {
      */
     // Motion Scaling: 1.0 = 1:1 ratio. 10.0 = 1cm real movement is 10cm virtual.
     EXPORT_API void SetScalingFactor(double scale);
-    EXPORT_API void SetDamping(double damping);
 }

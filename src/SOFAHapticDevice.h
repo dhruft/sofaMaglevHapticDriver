@@ -7,9 +7,11 @@
 #include <sofa/component/statecontainer/MechanicalObject.h>
 #include <sofa/core/behavior/MechanicalState.h>
 #include <sofa/type/Vec.h>
+#include <sofa/type/Quat.h>
 #include <sofa/defaulttype/VecTypes.h>
 #include <sofa/helper/TriangleOctree.h>
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -30,10 +32,16 @@ class SOFAHapticDevice : public sofa::component::controller::Controller
 public:
     static SOFAHapticDevice* s_instance; // Pointer to the active component
 
-    // Create a public thread-safe way to compute force
-    void computeHapticForce(double x, double y, double z,
-                            double u, double v, double w,
-                            double q, double& fx, double& fy, double& fz);
+    // Called from the 1 kHz tick thread with RAW device values (meters, radians).
+    // Applies scale/positionOffset/angleScale internally (cached atomics, so the
+    // haptic thread never touches SOFA Data), runs the LCP mini-solve via
+    // LCPForceFeedback<Rigid3>::computeWrench, and returns the wrench in DEVICE
+    // units: forces in N (divided by scale) and torques in Nm (divided by
+    // angleScale) -- virtual-work reciprocity.
+    void computeHapticWrench(double rawX, double rawY, double rawZ,
+                             double rotX, double rotY, double rotZ,
+                             double& fx, double& fy, double& fz,
+                             double& tx, double& ty, double& tz);
 
     // CHANGE 3: Update the macro
     SOFA_CLASS(SOFAHapticDevice, sofa::component::controller::Controller);
@@ -46,10 +54,11 @@ public:
     Data<int> d_button1;
     Data<sofa::type::vector<sofa::type::Vec3d>> d_targetForce;
     Data<double> d_scale;
+    Data<double> d_angleScale;      ///< virtual rotation = device rotation * angleScale (bunny uses 5x)
     Data<sofa::type::Vec3d> d_positionOffset;
     Data<double> d_k;
     Data<double> d_d;
-    Data<double> d_dampingForce;
+    Data<double> d_dampingForce;    ///< DEPRECATED, unused: damping is the controller's servo D-gain
     sofa::core::objectmodel::SingleLink<SOFAHapticDevice, sofa::component::haptics::ForceFeedback,sofa::core::objectmodel::BaseContext::SearchRoot> l_forceFeedback;
 
     // --- Swept-ghost anti-tunneling ---
@@ -96,6 +105,19 @@ public:
     void handleEvent(sofa::core::objectmodel::Event* event) override;
 
 private:
+    // Scale/offset caches readable from the 1 kHz haptic thread (SOFA Data is not
+    // thread-safe). Written in init()/reinit() only -- same semantics as the old
+    // SetScalingFactor push: GUI edits take effect on reinit.
+    std::atomic<double> m_scale{1.0};
+    std::atomic<double> m_angleScale{1.0};
+    std::atomic<double> m_offset[3]{ {0.0}, {0.0}, {0.0} };
+
+    // The single place the device->SOFA rotation convention lives (both threads use
+    // it): MLHI values[3..5] are small rotations about x/y/z (see bunny.cpp), scaled
+    // by angleScale and composed into a quaternion. At +-5 deg x angleScale the
+    // Euler-order error is a few percent -- acceptable.
+    sofa::type::Quat<double> deviceEulerToQuat(double rx, double ry, double rz) const;
+
     // Static environment mesh + its octree. The octree only borrows pointers,
     // so triangles/positions are owned copies; unique_ptr because
     // TriangleOctreeRoot is neither copyable nor movable (nodes back-point to it).

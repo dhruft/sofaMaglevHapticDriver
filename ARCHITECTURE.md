@@ -94,22 +94,24 @@ stiffness.
 
 Every millisecond, on the RPC callback thread:
 
-1. **Read pose** — raw flotor position (±12 mm workspace), multiply by `scale`
+1. **Read pose** — raw flotor position (±12 mm workspace) and rotation
+   (values[3..5], small angles about x/y/z), multiply position by `scale`
    (750 in the scene → ±9 SOFA units), store atomics.
-2. **Estimate velocity** — finite difference `Δpos × 1000`, then:
-   - *deadband* 10 µm (differentiation amplifies sensor noise ×1000),
-   - *low-pass filter* α = 0.1 (~10 ms time constant).
-3. **Compute force** — `s_instance->computeHapticForce(...)` →
-   `LCPForceFeedback<Rigid3>::computeForce`, the mini-solve (§5).
-4. **Scale reciprocity** — `f /= scale`. Positions are scaled up going in, so
-   forces must be scaled down coming out; this makes perceived stiffness
-   independent of the motion-scaling factor.
-5. **Damping** — `f -= v · damping` (0.01 in the scene). Dissipates the energy
-   the zero-order hold injects; this is what keeps stiff contact from buzzing.
-6. **Clamp** — ±8 N per axis (`MAX_FORCE`).
-7. **Render via position servo** (§6) — send gains + desired position.
-8. **Log** — timestamped force norms appended to an in-memory buffer, dumped
-   to `haptic_log.csv` on shutdown.
+2. **Estimate velocity** — finite difference `Δpos × 1000`, deadband 10 µm,
+   LPF α = 0.1. (Telemetry only — feeds the exported `GetVelocity`; it is *not*
+   used for damping. Dissipation is the controller's own servo D-gain, §6.)
+3. **Compute wrench** — `s_instance->computeHapticWrench(raw pos, raw rot)` →
+   `LCPForceFeedback<Rigid3>::computeWrench`, the mini-solve (§5). Scale,
+   `positionOffset` and `angleScale` are applied *inside* this call — the single
+   place the device↔SOFA mapping lives (the offset used to be skipped here, a
+   latent 1 kHz force error whenever `positionOffset ≠ 0`).
+4. **Scale reciprocity** — `f /= scale`, `τ /= angleScale` (also inside the
+   call). Positions/angles are scaled up going in, so forces/torques come back
+   down; perceived stiffness is independent of the motion-scaling factors.
+5. **Clamp** — ±8 N per axis (`MAX_FORCE`), ±1 Nm per axis (`MAX_TORQUE`).
+6. **Render via position servo** (§6) — contact-gated gains + desired pose.
+7. **Log** — timestamped force/torque norms appended to an in-memory buffer,
+   dumped to `haptic_log.csv` on shutdown.
 
 ---
 
@@ -119,10 +121,13 @@ Every millisecond, on the RPC callback thread:
 position:
 
 ```
-dx = (device position now) − (instrument free-motion position from last SOFA step)
+dx = (device pose now) − (instrument free-motion pose from last SOFA step)
+     // 6-DOF: with derivRotations=true the angular displacement (quaternion
+     // difference → rotation vector) is part of dx, so twisting the hand
+     // shifts violations too
 violations += J · dx          // "how deep are last frame's contacts, given my hand NOW?"
 solveTimed(tol, maxIt=100, timeout=0.8 ms)   // re-solve the contact LCP
-F = Jᵀ λ · forceCoef          // map contact impulses back to a 3D force
+W = Jᵀ λ · forceCoef          // contact impulses → full wrench (force + torque)
 ```
 
 - Contact **geometry** (J) is frozen for one SOFA step (~10 ms), but the contact
@@ -139,23 +144,42 @@ F = Jᵀ λ · forceCoef          // map contact impulses back to a 3D force
 
 ---
 
-## 6. Force Rendering on the Hardware: the Desired-Position Trick
+## 6. Wrench Rendering on the Hardware: the Desired-Position Trick, Contact-Gated
 
 The MLHI API has a direct `ml_SetForces`, but the driver deliberately renders
-through the controller's own **PD position servo** instead:
+through the controller's own **PD position servo** instead — and, following the
+reference bunny demo, the gains are **contact-gated per axis**:
 
 ```
-k = 4000 N/m, d = 30            (translation axes)
-desired_position = actual_position + F / k      →  servo produces  k·(despos − pos) ≈ F
+Translation (per axis):
+  free   (|F| ≈ 0):  p = 0,    d = 0        → flotor floats fully transparent
+  loaded          :  p = 4000, d = 30       → despos = pos + F/k renders F
+
+Rotation (per axis):
+  free   (|τ| ≈ 0):  p = 10,   d = 0.4,  desrot = current rot
+                     → target tracks the handle: no net spring torque, only
+                       damping, so the tool HOLDS whatever orientation you
+                       leave it at (free rotation / hold pose)
+  loaded          :  p = 50,   d = 0.6,  desrot = rot + τ/K_ROT
+                     → the same despos trick renders the torque
+                       (bunny renders its balance torques identically)
 ```
 
-Why this beats raw force commands:
-- **Network robustness** — the PD law runs *on the controller box*. A late RPC
-  tick means the flotor keeps rendering the last spring target instead of going limp.
-- **Bounded failure** — max offset is 8 N / 4000 = **2 mm**, so a stale command
-  can never fling the flotor across its 12 mm workspace.
+All damping is the controller's onboard D-gain — there is **no client-side
+damping**. Bunny proves d=30 alone kills stiff-contact buzz; an earlier version
+of this driver stacked a software `f -= v·0.01` term on top, which was both
+redundant and ~3000× weaker than the servo's own D — it was removed.
 
-Rotation axes get soft holding gains (p=10, d=0.4) to keep the handle level.
+Why the despos trick beats raw force commands:
+- **Network robustness** — the PD law runs *on the controller box*. During
+  contact, a late RPC tick means the flotor keeps rendering the last spring
+  target instead of going limp. (In free space the gains are zero, so a stale
+  tick leaves the flotor free — caught by the boundary gainset + gravity
+  feed-forward, exactly like bunny.)
+- **Bounded failure** — max offsets are 8 N / 4000 = **2 mm** and
+  1 Nm / 50 = **0.02 rad**, so a stale command can never fling the flotor
+  across its 12 mm / ~±5° workspace.
+
 Every axis carries the calibrated gravity feed-forward (`ml_FindGravity`, with
 `gravity.z − 1.0` to give the tool ~1 N of perceived mass).
 
@@ -312,11 +336,11 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 |---|---|---|
 | Servo/tick rate | 1000 Hz | Haptic transparency and stability |
 | LCP solve timeout | 0.8 ms | Fit the mini-solve inside the 1 ms tick |
-| Velocity deadband | 10 µm | Kill differentiated sensor noise |
-| Velocity LPF | α = 0.1 | Smooth damping term (~10 ms lag) |
-| Viscous damping | `damping` (0.01) | Dissipate ZOH energy → no contact buzz |
+| Velocity deadband / LPF | 10 µm / α = 0.1 | Clean `GetVelocity` telemetry (not used for damping) |
+| Servo D-gain (contact-gated) | d=30 trans / 0.6 rot | On-box dissipation of ZOH energy → no contact buzz; **zero in free space** |
 | Force clamp | ±8 N/axis | Hardware safety; caps despos offset at 2 mm |
-| Rendering stiffness | k=4000, d=30 | The PD spring that realizes the force |
+| Torque clamp | ±1 Nm/axis (`MAX_TORQUE`) | Hardware safety; caps desrot offset at 0.02 rad |
+| Rendering stiffness | k=4000 trans / K_ROT=50 rot | The PD spring that realizes the wrench (contact-gated) |
 | Boundary radius | 12 mm | Workspace constraint on the flotor |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |
 | Triple buffer | `mCP[3]` | Lock-free-ish LCP handoff between threads |
@@ -325,12 +349,16 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 
 ## 12. Known Limitations / Sharp Edges
 
-1. **Translation-only haptics.** `handleEvent` reads orientation but never
-   writes it into `d_position`, and `computeForce` is called with zero
-   orientation. The scene's `angularStiffness=2e6` therefore pins the
-   instrument to a **fixed identity orientation** — rotating the flotor does
-   nothing virtually, and no torques are rendered. The hardware and tick data
-   (`g_rotX/Y/Z`) already support 6-DOF; the gap is driver + scene plumbing.
+1. **6-DOF rotation, v1 limits.** Rotation in/torque out now work
+   (`angleScale`-scaled handle rotation drives the ghost quaternion; the
+   despos-rot trick renders τ), but: (a) the sweep proxy clamps only the
+   *center* translation — rotation-induced motion of the collision centerline
+   is not swept, so fast spins of a long tool near geometry can still tunnel
+   the tip; (b) torque fidelity is bounded by the tiny (~±5°) rotational
+   workspace and the ±1 Nm clamp; (c) the translational servo force acts at
+   the flotor center, so gripping at a lever arm feels a parasitic torque —
+   bunny compensates this (`balancefx/fy`, bunny.cpp:943), we don't yet;
+   (d) `createQuaterFromEuler` order error is a few % at ±5°×angleScale.
 2. **Log buffer is a real-time hazard.** `g_logBuffer.push_back` in the 1 kHz
    callback reallocates the whole vector once it outgrows the reserved 100k
    entries (~100 s of runtime) — a malloc inside a 1 ms tick. The 10 ms grace
@@ -344,16 +372,20 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
    rescued; the plane-distance gate is slightly permissive near thin fins
    approached edge-on.)
 5. **Dead Data fields**: `d_k`, `d_d`, `d_velocity`, `d_targetForce`,
-   `d_button1` are declared but unused in the loop.
+   `d_button1` are declared but unused in the loop; `d_dampingForce`
+   ("damping" in scenes) is kept only for scene compatibility and ignored —
+   the software damping path was removed after the bunny comparison.
 6. The `fastforcefeedback` branch (`FastLCPForceFeedback`,
    `FreeMotionMultiStepAnimationLoop`) is a WIP experiment at tightening this
    coupling further; `main` is what this document describes.
 
 ---
 
-*One-sentence summary: the MAGLEV's 1 kHz tick reads the flotor, re-solves
-SOFA's last-published contact LCP against the live hand position, and renders
-the resulting force as a ≤2 mm spring-target offset on the controller's own PD
-servo — while SOFA, ~10× slower, consumes the latest pose via atomics, drags a
-spring-coupled god-object instrument toward it, and publishes fresh contact
-geometry via a triple buffer, so neither loop ever waits for the other.*
+*One-sentence summary: the MAGLEV's 1 kHz tick reads the flotor's full pose,
+re-solves SOFA's last-published contact LCP against the live hand, and renders
+the resulting wrench as bounded spring-target offsets (≤2 mm / ≤0.02 rad) on
+the controller's own PD servo — with gains enabled only on loaded axes, so free
+space floats transparently — while SOFA, ~10× slower, consumes the latest pose
+via atomics, drags a spring-coupled god-object instrument toward it, and
+publishes fresh contact geometry via a triple buffer, so neither loop ever
+waits for the other.*

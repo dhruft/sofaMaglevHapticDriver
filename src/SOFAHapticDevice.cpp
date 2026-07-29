@@ -7,6 +7,8 @@
 #include <sofa/core/collision/Intersection.h>
 #include "VelocityBiasedDistance.h"
 #include <sofa/geometry/Triangle.h>
+#include <sofa/type/Transform.h>
+#include <sofa/type/SpatialVector.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -37,8 +39,9 @@ SOFAHapticDevice::SOFAHapticDevice()
     , d_button1(initData(&d_button1, "button1", "Button state"))
     , d_targetForce(initData(&d_targetForce, "targetForce", "Force to apply back to device"))
     , d_scale(initData(&d_scale, 1.0, "scale", "Motion scaling factor"))
+    , d_angleScale(initData(&d_angleScale, 5.0, "angleScale", "Rotation scaling factor: virtual rotation = device rotation * angleScale (device travel is only ~+-5 deg)"))
     , d_positionOffset(initData(&d_positionOffset, sofa::type::Vec3d(0,0,0), "positionOffset", "Offset added to device position in SOFA coordinates"))
-    , d_dampingForce(initData(&d_dampingForce, 0.0001, "damping", "Default damping applied to the force feedback"))
+    , d_dampingForce(initData(&d_dampingForce, 0.0001, "damping", "DEPRECATED, unused: damping is the controller's servo D-gain (contact-gated in the tick)"))
     , l_forceFeedback(initLink("forceFeedBack", "Link to the LCPForceFeedback component"))
     , d_enableSweep(initData(&d_enableSweep, true, "enableSweep", "Clamp ghost motion against obstacles to prevent tunneling on fast strokes"))
     , d_frontFaceOnly(initData(&d_frontFaceOnly, true, "frontFaceOnly", "Only block front-facing surfaces so the tool is never trapped inside; needs consistent mesh winding"))
@@ -87,9 +90,16 @@ void SOFAHapticDevice::cleanup()
 
 void SOFAHapticDevice::init()
 {
+    // Cache scale/offset/angleScale into atomics for the 1 kHz thread BEFORE the
+    // tick starts firing (StartHaptics registers it).
+    m_scale.store(d_scale.getValue());
+    m_angleScale.store(d_angleScale.getValue());
+    const sofa::type::Vec3d& off = d_positionOffset.getValue();
+    for (int i = 0; i < 3; ++i)
+        m_offset[i].store(off[i]);
+
     StartHaptics();
     SetScalingFactor(d_scale.getValue());
-    SetDamping(d_dampingForce.getValue());
 
     if (l_forceFeedback.empty())
     {
@@ -125,8 +135,13 @@ void SOFAHapticDevice::init()
 
 void SOFAHapticDevice::reinit()
 {
-    // Called if you change "scale" in the GUI at runtime
+    // Called if you change "scale"/"angleScale"/"positionOffset" in the GUI at runtime
     SetScalingFactor(d_scale.getValue());
+    m_scale.store(d_scale.getValue());
+    m_angleScale.store(d_angleScale.getValue());
+    const sofa::type::Vec3d& off = d_positionOffset.getValue();
+    for (int i = 0; i < 3; ++i)
+        m_offset[i].store(off[i]);
 }
 
 void SOFAHapticDevice::reset()
@@ -464,19 +479,46 @@ void SOFAHapticDevice::updateVelocityBias(const sofa::type::Vec3d& rawDelta)
                          len * accelMargin);
 }
 
-void SOFAHapticDevice::computeHapticForce(
-    double x, double y, double z,
-    double u, double v, double w, double q,
-    double& fx, double& fy, double& fz) {
+sofa::type::Quat<double> SOFAHapticDevice::deviceEulerToQuat(double rx, double ry, double rz) const
+{
+    const double s = m_angleScale.load();
+    return sofa::type::Quat<double>::createQuaterFromEuler(sofa::type::Vec3d(rx * s, ry * s, rz * s));
+}
+
+void SOFAHapticDevice::computeHapticWrench(
+    double rawX, double rawY, double rawZ,
+    double rotX, double rotY, double rotZ,
+    double& fx, double& fy, double& fz,
+    double& tx, double& ty, double& tz)
+{
+    fx = fy = fz = tx = ty = tz = 0.0;
     if (!m_forceFeedback) return;
 
-    // Use a local VecDeriv to interface with the LCP solver
-    sofa::type::Vec3d f(0,0,0);
+    const double scale = m_scale.load();
+    const double angleScale = m_angleScale.load();
 
-    // THIS IS THE KEY: The LCP mini-solve happens here at 1000Hz!
-    m_forceFeedback->computeForce(x, y, z, u, v, w, q, f[0], f[1], f[2]);
+    // Same device->SOFA mapping as handleEvent: scaled position + offset, scaled
+    // orientation. Evaluating the LCP at the offset position matters: the ghost
+    // gets the offset, so the violations must be shifted from the same pose.
+    const sofa::type::Vec3d pos(rawX * scale + m_offset[0].load(),
+                                rawY * scale + m_offset[1].load(),
+                                rawZ * scale + m_offset[2].load());
+    const sofa::type::Transform<SReal> world_H_tool(pos, deviceEulerToQuat(rotX, rotY, rotZ));
 
-    fx = f[0]; fy = f[1]; fz = f[2];
+    // THIS IS THE KEY: the LCP mini-solve happens here at 1000 Hz, returning the
+    // full 6-DOF wrench (force + torque = J^T lambda on the instrument frame).
+    const sofa::type::SpatialVector<SReal> V(sofa::type::Vec3d(0,0,0), sofa::type::Vec3d(0,0,0)); // unused by LCPForceFeedback
+    sofa::type::SpatialVector<SReal> W(sofa::type::Vec3d(0,0,0), sofa::type::Vec3d(0,0,0));
+    m_forceFeedback->computeWrench(world_H_tool, V, W);
+
+    // Reciprocity: positions are scaled up going in, so forces are scaled down
+    // coming out (and angles/torques likewise) -- perceived stiffness stays
+    // independent of the motion-scaling factors. Device and SOFA frames are
+    // axis-aligned, so components map 1:1.
+    const sofa::type::Vec3d& F = W.getForce();
+    const sofa::type::Vec3d& T = W.getTorque();
+    fx = F[0] / scale;      fy = F[1] / scale;      fz = F[2] / scale;
+    tx = T[0] / angleScale; ty = T[1] / angleScale; tz = T[2] / angleScale;
 }
 
 void SOFAHapticDevice::handleEvent(sofa::core::objectmodel::Event* event) {
@@ -524,6 +566,10 @@ void SOFAHapticDevice::handleEvent(sofa::core::objectmodel::Event* event) {
         // straight through the geometry.
         Coord& posDevice = sofa::helper::getWriteOnlyAccessor(d_position);
         posDevice.getCenter() = target + m_penetrationOffset;
+        // Orientation follows the handle (scaled); the spring's angularStiffness
+        // drags the instrument's rotation along. The sweep clamps only the center
+        // translation -- rotation-induced point motion is not swept (documented).
+        posDevice.getOrientation() = deviceEulerToQuat(u, v, w);
         m_prevGhost = target;         // CLEAN (no penetration) -> no accumulation
         m_prevRawTarget = rawTarget;  // track raw device motion for look-ahead
     }
