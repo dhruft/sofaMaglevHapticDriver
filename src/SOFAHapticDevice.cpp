@@ -531,6 +531,18 @@ void SOFAHapticDevice::handleEvent(sofa::core::objectmodel::Event* event) {
         double u, v, w;
         GetOrientation(&u, &v, &w);
 
+        // Rotation-mapping diagnostic: the MLHI docs are ambiguous about which of
+        // values[3..5] is roll vs pitch (position docs say [roll,pitch,yaw] with
+        // roll about y; the axis enum says index 3 = X rotation). Rotate ONE axis
+        // at a time and read which component moves. Throttled; prints only while
+        // the handle is actually rotated.
+        static int rotLog = 0;
+        if ((std::abs(u) > 0.01 || std::abs(v) > 0.01 || std::abs(w) > 0.01) && (++rotLog % 100) == 0)
+        {
+            printf("[HapticDriver rot] device rad = (%.3f, %.3f, %.3f) -> applied as rotations about SOFA x,y,z\n", u, v, w);
+            fflush(stdout);
+        }
+
         // Apply position offset
         const sofa::type::Vec3d& offset = d_positionOffset.getValue();
         sofa::type::Vec3d target(x + offset[0], y + offset[1], z + offset[2]);

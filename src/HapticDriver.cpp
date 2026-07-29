@@ -248,6 +248,24 @@ int StartHaptics() {
     ml_SetGravity(device_hdl, gravity);
     ml_DefyGravity(device_hdl);
 
+    // 4b. Rotational travel guard. Hard-rotating the flotor past its
+    // sensing/actuation envelope collapses levitation (SENSOR_OUT_OF_RANGE
+    // fault -> all forces cut -> crash). Bunny constrains the rotational axes
+    // to +-5 deg in normal operation (bunny.cpp:1557-1560); do the same.
+    // NOTE: this is NOT the reverted translational-wall experiment -- inside
+    // these limits the rotational axes always run the p=10 level-hold servo,
+    // so there is no undamped side of the wall and no limit cycle; the wall
+    // only adds a firm stop at the ends. Translational axes stay unconstrained.
+    ml_gain_vec_t constrained_gains = {0};
+    constrained_gains.values[3].p = 50; constrained_gains.values[3].d = 0.15;
+    constrained_gains.values[4].p = 50; constrained_gains.values[4].d = 0.15;
+    constrained_gains.values[5].p = 15; constrained_gains.values[5].d = 0.15;
+    ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_CONSTRAINED, constrained_gains);
+
+    const float ROT_LIMIT = 0.0872664626f; // 5 deg, bunny's AXIS_SIZE
+    for (int i = 3; i < 6; i++)
+        ml_ConstrainAxis(device_hdl, (ml_axis_index_t)i, -ROT_LIMIT, ROT_LIMIT);
+
     // 5. Start Loop (g_running must be set before the tick is registered)
     g_running = true;
     ml_RegisterCallbackTick(device_hdl, tick_callback);
