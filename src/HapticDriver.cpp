@@ -63,6 +63,25 @@ int button_callback(ml_device_handle_t dev, ml_button_t butt) {
     return 0;
 }
 
+// --- FAULT CALLBACK ---
+// A fault (overspeed, sensor out of range, coil overtemp/overcurrent) makes the
+// controller shut down ALL forces -- the "flotor drops and feedback goes dead"
+// failure mode. Print it loudly so the cause is visible in the runSofa console.
+int fault_callback(ml_device_handle_t dev, ml_fault_t fault) {
+    if (fault.value == 0) {
+        printf("[HapticDriver] controller fault CLEARED\n");
+    } else {
+        printf("[HapticDriver] controller FAULT 0x%x:%s%s%s%s (all forces shut down)\n",
+               fault.value,
+               (fault.value & ML_FAULT_TYPE_SENSOR_OUT_OF_RANGE) ? " SENSOR_OUT_OF_RANGE" : "",
+               (fault.value & ML_FAULT_TYPE_COIL_OVERTEMP)       ? " COIL_OVERTEMP" : "",
+               (fault.value & ML_FAULT_TYPE_COIL_OVERCURRENT)    ? " COIL_OVERCURRENT" : "",
+               (fault.value & ML_FAULT_TYPE_FLOTOR_OVERSPEED)    ? " FLOTOR_OVERSPEED" : "");
+    }
+    fflush(stdout);
+    return 0;
+}
+
 int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     if (!g_running) return 0;
 
@@ -213,6 +232,7 @@ int StartHaptics() {
 
     // 2. Takeoff
     ml_RegisterCallbackButtonPressed(device_hdl, button_callback);
+    ml_RegisterCallbackFault(device_hdl, fault_callback);
     if (ml_Takeoff(device_hdl) != ML_STATUS_OK) {
         printf("Takeoff failed\n");
         ml_Disconnect(device_hdl);
@@ -225,10 +245,18 @@ int StartHaptics() {
     // 4. Gravity Calibration
     // NOTE: bunny subtracts 1 N from Z for "mass sensation", but it can afford to:
     // its flotor rests against stiff constrained walls. With contact-gated gains
-    // (free space p=0, d=0) the feed-forward is the ONLY thing holding the flotor,
-    // so it must cancel gravity EXACTLY -- a deficit makes the flotor free-fall
-    // the moment the tick takes over from takeoff.
-    ml_FindGravity(device_hdl, &gravity);
+    // (free space p=0, d=0) the feed-forward is the main thing holding the flotor,
+    // so it must cancel gravity as exactly as possible (the constraint walls in 4c
+    // are the backstop for the residual error).
+    if (ml_FindGravity(device_hdl, &gravity) != ML_STATUS_OK) {
+        printf("[HapticDriver] ml_FindGravity FAILED - no gravity ff; flotor will rest on the constraint walls\n");
+        memset(&gravity, 0, sizeof(gravity));
+    } else {
+        printf("[HapticDriver] gravity ff: (%.3f %.3f %.3f | %.3f %.3f %.3f)\n",
+               gravity.values[0], gravity.values[1], gravity.values[2],
+               gravity.values[3], gravity.values[4], gravity.values[5]);
+    }
+    fflush(stdout);
     ml_SetGravity(device_hdl, gravity);
     ml_DefyGravity(device_hdl);
 
@@ -245,6 +273,32 @@ int StartHaptics() {
     boundary_gains.values[4].p = 50;    boundary_gains.values[4].d = 0.15;
     boundary_gains.values[5].p = 15;    boundary_gains.values[5].d = 0.15;
     ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_BOUNDARY, boundary_gains);
+
+    // 4c. Constraint walls (bunny's ACTUAL launch stabilizer). Gravity ff is
+    // open-loop: FindGravity calibrates at the center pose, and the coil force
+    // constants change as the flotor moves, so ff alone cannot hold it -- with
+    // free-space gains at zero any drift runs away, the flotor falls out of
+    // sensing range and force feedback dies. Bunny never relies on the ff: it
+    // constrains ALL SIX axes to a box with stiff, heavily damped CONSTRAINED
+    // gains and lets the flotor rest against those walls whenever it isn't held
+    // (bunny.cpp:1544-1560). Do the same: +-10 mm translation (inside the 12 mm
+    // sphere and the sensor range) and +-5 deg rotation (keeps the attitude near
+    // nominal so levitation stays healthy even with hold-pose rotation).
+    ml_gain_vec_t constrained_gains = {0};
+    constrained_gains.values[0].p = 12500; constrained_gains.values[0].d = 58;
+    constrained_gains.values[1].p = 12500; constrained_gains.values[1].d = 58;
+    constrained_gains.values[2].p = 15000; constrained_gains.values[2].d = 60;
+    constrained_gains.values[3].p = 50;    constrained_gains.values[3].d = 0.15;
+    constrained_gains.values[4].p = 50;    constrained_gains.values[4].d = 0.15;
+    constrained_gains.values[5].p = 15;    constrained_gains.values[5].d = 0.15;
+    ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_CONSTRAINED, constrained_gains);
+
+    const float TRANS_LIMIT = 0.010f;        // m, just inside boundary/sensor range
+    const float ROT_LIMIT   = 0.0872664626f; // 5 deg, bunny's AXIS_SIZE
+    for (int i = 0; i < 3; i++)
+        ml_ConstrainAxis(device_hdl, (ml_axis_index_t)i, -TRANS_LIMIT, TRANS_LIMIT);
+    for (int i = 3; i < 6; i++)
+        ml_ConstrainAxis(device_hdl, (ml_axis_index_t)i, -ROT_LIMIT, ROT_LIMIT);
 
     // 5. Start Loop (g_running must be set before the tick is registered)
     g_running = true;
@@ -285,6 +339,7 @@ int StopHaptics() {
 
     // 1. Stop the User Input
     ml_UnregisterCallbackButtonPressed(device_hdl);
+    ml_UnregisterCallbackFault(device_hdl);
 
     // 2. SAFETY: Set "Holding Gains"
     // These values (from your working snippet) are tuned to hold the device 

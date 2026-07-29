@@ -327,7 +327,13 @@ for deformables/grazing (where the proxy doesn't pin). Data: `lookAhead`,
 **Start** (`SOFAHapticDevice::init` → `StartHaptics`):
 connect → register button callback → `ml_Takeoff` (levitate to center) →
 boundary radius 12 mm → gravity calibration (`FindGravity`, `DefyGravity`,
-full compensation — no z−1 mass hack) → BOUNDARY gainset (damped catch) →
+full compensation — no z−1 mass hack; result printed, zeroed on failure) →
+BOUNDARY + CONSTRAINED gainsets (damped catch) → `ml_ConstrainAxis` walls on
+all six axes (±10 mm / ±5°) — **bunny's actual launch stabilizer**: gravity ff
+is open-loop (calibrated at center, coil constants change with position), so
+with free-space gains at zero the flotor must have stiff damped walls to rest
+against, or any drift runs away, exits sensing range, and kills feedback →
+fault callback (prints controller faults — the "forces went dead" tell) →
 register 1 kHz tick → speed limits (10 m/s trans, 50 rad/s rot).
 
 **Stop** (`cleanup`/destructor → `StopHaptics`):
