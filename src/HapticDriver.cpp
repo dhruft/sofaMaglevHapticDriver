@@ -223,11 +223,28 @@ int StartHaptics() {
     ml_SetBoundaryRadius(device_hdl, DEVICE_RADIUS);
 
     // 4. Gravity Calibration
-    // In bunny.cpp, they subtract 1 from Z to add mass sensation
+    // NOTE: bunny subtracts 1 N from Z for "mass sensation", but it can afford to:
+    // its flotor rests against stiff constrained walls. With contact-gated gains
+    // (free space p=0, d=0) the feed-forward is the ONLY thing holding the flotor,
+    // so it must cancel gravity EXACTLY -- a deficit makes the flotor free-fall
+    // the moment the tick takes over from takeoff.
     ml_FindGravity(device_hdl, &gravity);
-    gravity.values[2] -= 1.0; 
     ml_SetGravity(device_hdl, gravity);
     ml_DefyGravity(device_hdl);
+
+    // 4b. Boundary gainset: how the 12 mm sphere catches the flotor. The boundary
+    // force is ADDED to the NORMAL gainset (see API), and with free-space gains at
+    // zero this is the only backstop -- controller defaults are underdamped and
+    // clatter. Values are bunny's constrained-wall gains (firm + heavily damped).
+    // ff stays 0 here: gravity ff already lives in the NORMAL gainset.
+    ml_gain_vec_t boundary_gains = {0};
+    boundary_gains.values[0].p = 12500; boundary_gains.values[0].d = 58;
+    boundary_gains.values[1].p = 12500; boundary_gains.values[1].d = 58;
+    boundary_gains.values[2].p = 15000; boundary_gains.values[2].d = 60;
+    boundary_gains.values[3].p = 50;    boundary_gains.values[3].d = 0.15;
+    boundary_gains.values[4].p = 50;    boundary_gains.values[4].d = 0.15;
+    boundary_gains.values[5].p = 15;    boundary_gains.values[5].d = 0.15;
+    ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_BOUNDARY, boundary_gains);
 
     // 5. Start Loop (g_running must be set before the tick is registered)
     g_running = true;

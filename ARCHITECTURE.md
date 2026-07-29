@@ -180,8 +180,15 @@ Why the despos trick beats raw force commands:
   1 Nm / 50 = **0.02 rad**, so a stale command can never fling the flotor
   across its 12 mm / ~±5° workspace.
 
-Every axis carries the calibrated gravity feed-forward (`ml_FindGravity`, with
-`gravity.z − 1.0` to give the tool ~1 N of perceived mass).
+Every axis carries the calibrated gravity feed-forward (`ml_FindGravity`,
+**uncorrected**). Bunny subtracts 1 N from z for "mass sensation", but its
+flotor rests on stiff constrained walls; with free-space gains at zero the
+feed-forward is the only thing holding the flotor, so any deficit makes it
+free-fall onto the boundary (this was a real launch bug). The 12 mm boundary
+sphere is the backstop, and its BOUNDARY gainset is explicitly configured with
+bunny's constrained-wall values (p=12500/12500/15000, d=58/58/60 — firm and
+heavily damped, so the catch is quiet; boundary forces are *added* to the
+NORMAL gainset, so its ff stays 0).
 
 ---
 
@@ -319,7 +326,8 @@ for deformables/grazing (where the proxy doesn't pin). Data: `lookAhead`,
 
 **Start** (`SOFAHapticDevice::init` → `StartHaptics`):
 connect → register button callback → `ml_Takeoff` (levitate to center) →
-boundary radius 12 mm → gravity calibration (`FindGravity`, z−1, `DefyGravity`) →
+boundary radius 12 mm → gravity calibration (`FindGravity`, `DefyGravity`,
+full compensation — no z−1 mass hack) → BOUNDARY gainset (damped catch) →
 register 1 kHz tick → speed limits (10 m/s trans, 50 rad/s rot).
 
 **Stop** (`cleanup`/destructor → `StopHaptics`):
@@ -342,6 +350,8 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Torque clamp | ±1 Nm/axis (`MAX_TORQUE`) | Hardware safety; caps desrot offset at 0.02 rad |
 | Rendering stiffness | k=4000 trans / K_ROT=50 rot | The PD spring that realizes the wrench (contact-gated) |
 | Boundary radius | 12 mm | Workspace constraint on the flotor |
+| Boundary gainset | p=12.5-15k, d=58-60 | Damped catch at the sphere (only backstop when free-space gains are 0) |
+| Gravity ff | full (no −1 N hack) | Sole support in free space — a deficit = free fall |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |
 | Triple buffer | `mCP[3]` | Lock-free-ish LCP handoff between threads |
 
