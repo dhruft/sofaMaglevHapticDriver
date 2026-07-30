@@ -168,8 +168,9 @@ cuts **all** forces (hardware-verified failure mode). A `ml_ConstrainAxis`
 travel guard backs this up: ±3° on the tilt axes, ±5° on yaw — per-axis because
 testing showed the sensing envelope is **anisotropic** (side tilt survived to a
 5° wall; toward/away tilt faulted before 5°, so its wall must sit inside the
-sensing range). Constraint returns are checked and the resulting axis modes are
-printed at startup. Every axis carries the calibrated gravity feed-forward
+sensing range). Constraint returns are checked and the applied limits printed at
+startup. (Do **not** verify via `ml_GetAxisModes`: it segfaults inside this
+client library's own RPC serializer — see §12.) Every axis carries the calibrated gravity feed-forward
 (`ml_FindGravity`, with `gravity.z − 1.0` to give the tool ~1 N of perceived
 mass). **Torques from the wrench are computed but not rendered** (see the
 post-mortem below).
@@ -343,7 +344,7 @@ for deformables/grazing (where the proxy doesn't pin). Data: `lookAhead`,
 connect → register button callback → `ml_Takeoff` (levitate to center) →
 boundary radius 12 mm → gravity calibration (`FindGravity`, z−1, `DefyGravity`;
 result printed) → rotational travel guard (±3° tilt / ±5° yaw, CONSTRAINED
-gainset; returns checked, axis modes printed) → fault callback (fail-fast:
+gainset; returns checked, limits printed) → fault callback (fail-fast:
 decoded fault → log dump → `exit(1)`) →
 register 1 kHz tick → speed limits (10 m/s trans, 50 rad/s rot).
 
@@ -401,6 +402,12 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
    approached edge-on.)
 5. **Dead Data fields**: `d_k`, `d_d`, `d_velocity`, `d_targetForce`,
    `d_button1` are declared but unused in the loop.
+6. **Broken MLHI client-library functions.** `ml_GetAxisModes` segfaults in
+   the library's own RPC argument serializer (`serialize_int` ←
+   `dealwith_function_argument_in`, see `seg_fault.txt`) — never call it.
+   `ml_GetFrame`/`ml_SetFrame`/grasp gains are documented "Not Yet
+   Implemented". Treat any ml_ function bunny doesn't exercise as suspect
+   until proven on hardware.
 6. The `fastforcefeedback` branch (`FastLCPForceFeedback`,
    `FreeMotionMultiStepAnimationLoop`) is a WIP experiment at tightening this
    coupling further; `main` is what this document describes.

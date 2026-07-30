@@ -51,6 +51,12 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
 # Include path so it finds HapticDriver.h
 target_include_directories(${PROJECT_NAME} PUBLIC src)
 
+# Stamp registered components with this plugin's target name. Without it the
+# ObjectFactory entries carry an empty target, so RequiredPlugin's
+# getEntriesFromTarget("HapticDriver") finds nothing and warns
+# "No component has been registered from HapticDriver".
+target_compile_definitions(${PROJECT_NAME} PRIVATE SOFA_TARGET=${PROJECT_NAME})
+
 # Install rules
 install(TARGETS ${PROJECT_NAME}
         LIBRARY DESTINATION lib

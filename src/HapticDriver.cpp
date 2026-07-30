@@ -302,16 +302,13 @@ int StartHaptics() {
             printf("[HapticDriver] ml_ConstrainAxis(axis %d) FAILED (%d) - no travel guard on that axis!\n", i, cres);
     }
 
-    // Read back and print the axis modes so a silently-missing constraint is
-    // visible in the console (expect axes 3-5 = 2 (CONSTRAINED), 0-2 = 0 (NORMAL)).
-    ml_axis_mode_vec_t modes;
-    if (ml_GetAxisModes(device_hdl, &modes) == ML_STATUS_OK) {
-        printf("[HapticDriver] axis modes: %d %d %d | %d %d %d (0=NORMAL 1=LOCKED 2=CONSTRAINED)\n",
-               modes.axis_mode[0], modes.axis_mode[1], modes.axis_mode[2],
-               modes.axis_mode[3], modes.axis_mode[4], modes.axis_mode[5]);
-    } else {
-        printf("[HapticDriver] ml_GetAxisModes FAILED\n");
-    }
+    // NOTE: do NOT call ml_GetAxisModes here. It is broken in this client
+    // library build: it segfaults inside the library's own RPC serializer
+    // (serialize_int <- dealwith_function_argument_in <- invoke_remote_function,
+    // see seg_fault.txt) -- same vintage as the "Not Yet Implemented" ml_GetFrame.
+    // The checked ml_ConstrainAxis returns above are the constraint verification.
+    printf("[HapticDriver] rotational travel guard set: tilt +-%.1f deg, yaw +-%.1f deg\n",
+           ROT_LIMIT_TILT * 57.2958, ROT_LIMIT_YAW * 57.2958);
     fflush(stdout);
 
     // 5. Start Loop (g_running must be set before the tick is registered)
