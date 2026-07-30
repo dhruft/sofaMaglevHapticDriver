@@ -50,7 +50,7 @@ that must change too.
 
 | Piece | File | Role |
 |---|---|---|
-| MLHI API | `include/ml_*.h`, `lib/libmlhi_api_linux.a` | RPC client to the controller box; delivers the 1 kHz tick callback |
+| MLHI API | `include/ml_*.h`, `lib/libmlhi_api_linux.a` | RPC client to the controller box; delivers the 1 kHz tick callback — condensed reference + hardware field notes in `MLHI_API.md` |
 | C driver core | `src/HapticDriver.cpp` | `tick_callback` (the 1 kHz loop), lifecycle, atomics, safety |
 | SOFA component | `src/SOFAHapticDevice.{h,cpp}` | Scene-graph object: exposes `position` Data, bridges tick thread → `LCPForceFeedback` |
 | SOFA haptics | `Sofa/Component/Haptics/.../LCPForceFeedback.{h,inl,cpp}` | Multirate bridge: snapshots the contact LCP, re-solves it at 1 kHz |

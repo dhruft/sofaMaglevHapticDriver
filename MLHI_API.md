@@ -1,0 +1,224 @@
+# MLHI API Reference (condensed)
+
+Condensed from the *Magnetic Levitation Haptic Interface API 1.50* manual
+(Doxygen, CMU Robotics Institute / Microdynamic Systems Laboratory), annotated
+with **field notes** from running this driver against the real hardware.
+Headers live in `include/ml_*.h`; the client library is `lib/libmlhi_api_linux.a`.
+
+> **Golden rule (learned the hard way):** treat any `ml_` function that
+> bunny.cpp does not exercise as suspect until proven on hardware — see
+> [Field notes](#field-notes-hardware-truth) at the bottom.
+
+---
+
+## 1. System layout
+
+Three parts: **MLHI head** (the levitated flotor + optical sensing + coils) ↔
+**MLHI controller box** (QNX; runs the levitation servo, the PIDF controller,
+and the RPC server; keeps the flotor stable even if the client is overwhelmed)
+↔ **client PC** (Linux/Windows; this driver) over crossover Ethernet
+(ours: `192.168.0.2`) or USB 2.0. All client calls are RPCs to the controller.
+
+Apps can also run *on* the controller (`PROTOCOL_UDP` + `ADDRESS_SELF`), at the
+cost of competing with the max-priority servo processes.
+
+## 2. Coordinate system & units
+
+Right-handed frames. Flotor frame **F** (origin at center of the hemispherical
+flotor, attached to the handle) coincides with stator frame **S** at pose
+`0,0,0,0,0,0`; the **y** axis of S points at the fiducial mark on the stator
+housing. A user frame **U** could be set via `ml_SetFrame` — **but SetFrame /
+GetFrame are Not Yet Implemented** in this API version.
+
+**Rotation naming (manual §1.3):** positive roll φ about **y**, pitch θ about
+**x**, yaw ψ about **z**. But the axis enum says index 3 = "X rotation" =
+`ML_AXIS_PITCH`, index 4 = "Y rotation" = `ML_AXIS_ROLL` — while the position
+docs list arrays as `[x, y, z, roll, pitch, yaw]`. **The manual contradicts
+itself about whether `values[3]` is roll-about-y or pitch-about-x.** Bunny
+treats `values[3..5]` as rotations about x/y/z respectively; verify empirically
+(the driver's `[HapticDriver rot]` printout exists for this).
+
+Units (SI throughout): force N, torque N·m, length m, angle rad, time s,
+temperature °C, potential V, current A. Gains: translational `P(N/m)
+I(N/ms) D(Ns/m) F(N)`; rotational `P(Nm/rad) I(Nm/rads) D(Nms/rad) F(Nm)`.
+
+## 3. Core concepts
+
+### Gainsets (`ml_gainset_type_t`)
+A gainset = PIDF params for all 6 axes. Four of them:
+
+| Gainset | Applies when |
+|---|---|
+| `NORMAL` | ordinary PIDF control (what the tick rewrites every ms) |
+| `LOCKED` | an axis locked via `ml_LockAxis` |
+| `CONSTRAINED` | an axis is **outside** its `ml_ConstrainAxis` limits |
+| `BOUNDARY` | flotor is **outside** the boundary sphere; these forces are **added** to NORMAL/LOCK forces |
+
+### Axis modes (`ml_axis_mode_t`)
+Per-axis: `NORMAL` (PID), `LOCKED`, `CONSTRAINED`, `BOUNDARY` (internal).
+
+### Control levels are mutually exclusive
+Position (`ml_SetDesiredPosition`), velocity (`ml_SetVelocity`), force
+(`ml_SetForce*`), and raw current (`ml_SetCurrents`) commands **replace or
+nullify each other**: issuing one switches the controller's management mode,
+and the transitions "may not always result in stable operation". E.g. calling
+`ml_SetForces` after position control bypasses the PIDF entirely. (The grasp
+axis is independent of the six principal axes.)
+
+### Connection modes
+One client may hold **Command mode** (set + get) at a time; any number may
+attach **Receive-Only** (get only). `ml_Connect(&hdl, addr)` returns the device
+handle used as the first argument of every other call.
+
+## 4. Function reference
+
+Return convention: `ML_STATUS_OK (0)` on success;
+`ML_STATUS_INVALID_DEVICE_HANDLE` for a bad handle;
+`ML_STATUS_COMM_CONNECTION` on RPC failure. Setters generally guarantee
+no-change-on-error. Only extra semantics are noted below.
+
+### High level
+
+| Function | Purpose / notes |
+|---|---|
+| `ml_Takeoff(hdl)` | Levitate from powered-down to pose `[0,0,0,0,0,0]` with default gains. **Blocks** until done. `ML_STATUS_FLOTOR_TAKEN_OFF` if already up. |
+| `ml_Land(hdl)` | Gradually zero all gains on all 6 axes, landing the flotor. **Blocks.** |
+| `ml_SetGainVecAxes(hdl, gainset, ml_gain_vec_t)` / `ml_GetGainVecAxes` | Set/get all 24 PIDF values of a gainset at once. (The tick calls the setter every 1 ms.) |
+| `ml_SetGainVecAxis` / `ml_GetGainVecAxis` | One axis's 4 PIDF values in a gainset. |
+| `ml_SetGainVecSingle` / `ml_GetGainVecSingle` | One gain component (P/I/D/FF) of one axis. |
+| `ml_ResetGainVecAxes(hdl, gainset)` | Smoothly reset a gainset to system defaults over a few seconds. |
+| `ml_SetGainVecGrasp` / `ml_GetGainVecGrasp` | **Not Yet Implemented.** |
+| `ml_FindGravity(hdl, &gravity)` | Calibrates the anti-gravity feed-forward wrench. **Blocks and wiggles the flotor** — never call mid-simulation, and don't touch the flotor during it. Calibrated **at the center pose** (open-loop elsewhere — see field notes). |
+| `ml_SetGravity(hdl, gravity)` | Store a gravity wrench (in the user frame). |
+| `ml_GetGravity(hdl, &gravity)` | Read the stored gravity wrench. |
+| `ml_DefyGravity(hdl)` | Copy the stored gravity wrench into the NORMAL gainset's FF terms. Proper sequence: Find → Set → Defy. |
+| `ml_LockAxis(hdl, axis)` | Lock an axis at its current position (LOCKED gainset). |
+| `ml_UnlockAxis(hdl, axis)` | Return an axis to NORMAL (undoes Lock **and** Constrain). |
+| `ml_ConstrainAxis(hdl, axis, min, max)` | Virtual walls on one axis (m or rad). Outside the range the CONSTRAINED gainset pushes back; desired positions get **clipped** to the range; a flotor already outside is moved to the nearest bound. Re-call to adjust; `ml_UnlockAxis` to remove. |
+| `ml_GetAxisModes(hdl, &modes)` | Read the 6 axis modes. ⚠ **SEGFAULTS in our client library** — see field notes. |
+| `ml_SetBoundaryRadius(hdl, r)` / `ml_GetBoundaryRadius` | Spherical workspace bound (m). Outside it, BOUNDARY-gainset forces push back toward the surface, **additive** to NORMAL/LOCK. |
+| `ml_SetFrame` / `ml_GetFrame` | User coordinate frame offset **from the default frame**. **Not Yet Implemented.** |
+
+### Haptic interaction
+
+| Function | Purpose / notes |
+|---|---|
+| `ml_GetActualPosition(hdl, &pos)` | Current pose `[x,y,z (m), rot3,rot4,rot5 (rad)]`. `pos.isOutOfRange` flags an illegal pose. |
+| `ml_GetVelocity(hdl, &vel)` | Current 6-vector velocity (m/s, rad/s) from the controller's own kinematics. |
+| `ml_SetForces(hdl, wrench)` / `ml_GetForces` | Apply/read the full 6-DOF wrench (N, N·m). Switches to force-control mode (see §3). |
+| `ml_SetForceAxis` / `ml_GetForceAxis` | Single-axis force/torque. Same mode caveat. |
+| `ml_GetButtonStatus(hdl, &btn)` | Handle buttons; `btn.left` / `btn.right`, non-zero = pressed. (Prefer the callback.) |
+| `ml_SetServoFrequency(hdl, hz)` / `ml_GetServoFrequency` | Servo + tick-callback rate. Default **1000 Hz**, valid 100–10000. `ML_STATUS_DATA_TIME_OUT_OF_RANGE` outside that. ⚠ our tick's velocity estimate hardcodes 1 kHz — change both or neither. |
+
+### Robotic (PIDF desired state)
+
+| Function | Purpose / notes |
+|---|---|
+| `ml_SetDesiredPosition(hdl, pos)` | New PIDF target pose (the despos trick calls this every tick). May return `ML_STATUS_POS_OUT_OF_RANGE` outside the position boundaries; constrained axes clip instead. |
+| `ml_GetDesiredPosition(hdl, &pos)` | Read the current target. |
+| `ml_SetVelocity(hdl, vel)` | Command a desired 6-vector velocity. Mode-switch caveat (§3). |
+
+### Callbacks
+
+Register/unregister pairs; re-registering overwrites. First argument of every
+callback is the device handle.
+
+| Event | Register / payload |
+|---|---|
+| Tick (servo interval start) | `ml_RegisterCallbackTick(hdl, fn)` — `fn(hdl, ml_position_t*)` with the just-computed pose. Fires at the servo frequency. **This is the driver's 1 kHz loop.** |
+| Button change | `ml_RegisterCallbackButtonPressed` — `fn(hdl, ml_button_t)`. |
+| Fault change | `ml_RegisterCallbackFault` — `fn(hdl, ml_fault_t)` on ready→fault **and** fault→ready (value 0 = cleared). Default if unregistered: print + close the connection. |
+| Boundary violation | `ml_RegisterCallbackFlotorBoundaryViolation` — `fn(hdl, ml_boundary_violation_t*)`: 7 ints, [0..5] per-axis constraint violation (−1 min / +1 max / 0), [6] sphere violation. |
+| Coil overtemp | `ml_RegisterCallbackOvertemp` — `fn(hdl, ml_temps_t*)` with 6 estimated coil temps. Default if unregistered: **emergency shutdown**. |
+
+### Miscellaneous
+
+| Function | Purpose / notes |
+|---|---|
+| `ml_Connect(&hdl, addr)` / `ml_Disconnect(hdl)` | Open/close the RPC connection. |
+| `ml_GetFault(hdl, &fault)` | Poll the fault bitmap (see §6). 0 = no fault. |
+| `ml_ResetFault(hdl)` | Attempt fault → READY; succeeds only once all fault conditions are physically cleared. |
+| `ml_GetTemp(hdl, &temps)` | Estimated temps of the 6 coils (°C). |
+| `ml_GetVersion(hdl, cbuf, sbuf)` | Client + server API version strings. |
+| `ml_Shutdown(hdl)` | **Reboots the controller box.** |
+
+### Low level ("use at your own risk")
+
+Direct hardware access; can command values harmful to the hardware.
+
+| Function | Purpose / notes |
+|---|---|
+| `ml_SetCurrents(hdl, currents)` / `ml_GetCurrents` | Raw per-coil currents (A). Clipped to limits (returns `DATA_CURRENT_OUT_OF_RANGE` after writing clipped values). Mode-switch caveat (§3). |
+| `ml_SetCurrentLimits` / `ml_GetCurrentLimits` | Per-coil current caps; all outputs (client or controller) are clipped to them. |
+| `ml_SetGraspCurrent(Limit)` / `ml_GetGraspCurrent(Limit)` | Grasp-axis current + cap (independent 7th axis). |
+| `ml_SetSpeedLimits(hdl, maxspeeds)` / `ml_GetSpeedLimits` | Per-axis speed caps. **Exceeding one shuts down all forces** and fires the fault callback (`FLOTOR_OVERSPEED`). Negative values → `DATA_SPEED_OUT_OF_RANGE`. |
+| `ml_GetCellPosition(hdl, &a, &b, &c)` | Dewarped (x, y) of the LED spots on the three lat cells (m); `isValid` per cell. |
+| `ml_GetRawCellData(hdl, &raw)` | 12 raw PSD voltages (±10 V). |
+| `ml_SetLatCellOffset` / `ml_GetLatCellOffset` | Lat-cell calibration offsets `[x(m), y(m), t(rad)]` ×3 — only with a calibration fixture in place. |
+| `ml_GetLatCellLimit(hdl, &limit)` | Max x/y range of the lat cells (m). |
+| `ml_SetAuxDac(hdl, volts)` | Aux diagnostic output, clamped to ±10 V. |
+
+## 5. Key types (ml_types.h)
+
+| Type | Shape |
+|---|---|
+| `ml_position_t` | `float values[6]` = `[x,y,z, rot3,rot4,rot5]` + `int isOutOfRange` |
+| `ml_gain_pid_t` | `p, i, d, ff` (all `ml_gain_t` = float) |
+| `ml_gain_vec_t` | `ml_gain_pid_t values[6]` |
+| `ml_float6_t` | `float values[6]` — aliased as `ml_forces_t`, `ml_velocities_t`, `ml_temps_t`, `ml_currents_t` |
+| `ml_button_t` | `int left, right` (non-zero = pressed) |
+| `ml_fault_t` | `unsigned int value` — bitmap of `ml_fault_type_t` |
+| `ml_boundary_violation_t` | `int values[7]` |
+| `ml_axis_mode_vec_t` | `enum ml_axis_mode_t axis_mode[6]` |
+| `ml_sensor_t` / `ml_sensor_offset_t` / `ml_sensor_raw_data_t` | lat-cell readouts / offsets / 12 raw voltages |
+| `ml_device_handle_t` | opaque `ml_device_t*` from `ml_Connect` |
+
+Axis indices: 0=X, 1=Y, 2=Z, 3=X_ROT(`PITCH`), 4=Y_ROT(`ROLL`), 5=Z_ROT(`YAW`),
+6=`GRASP`. (Note the pitch/roll naming clash with §2.)
+
+Fault bits: `SENSOR_OUT_OF_RANGE=1`, `COIL_OVERTEMP=2`,
+`COIL_OVERCURRENT=4` (~2 A avg over 1 min), `FLOTOR_OVERSPEED=8`.
+
+## 6. Constants & status codes
+
+`ml_constants.h`: `ML_NUM_AXES/COILS=6`, current range ±3.5 A, coil temp range
+0–250 °C, servo 100/**1000**/10000 Hz (min/default/max).
+
+`ml_error.h` (subset): `OK=0`, `DATA_GAIN_OUT_OF_RANGE=0x1`,
+`DATA_AXIS_INVALID=0x4`, `DATA_POS_OUT_OF_RANGE=0x5`,
+`DATA_FORCE_OUT_OF_RANGE=0x6`, `DATA_CURRENT_OUT_OF_RANGE=0x7`,
+`DATA_TIME_OUT_OF_RANGE=0x8`, `INVALID_DEVICE_HANDLE=0x9`,
+`DATA_SPEED_OUT_OF_RANGE=0xa`, `NULL_POINTER=0xf`, `COMM_CONNECTION=0x10`,
+`MEMORY_EXHAUSTED=0x60`, `THREAD_ERROR=0x61`, `FLOTOR_LANDED=0x100`,
+`FLOTOR_TAKEN_OFF=0x200`, `FLOTOR_OFFLINE=0x300`, `FLOTOR_OVERHEAT=0x400`.
+
+## 7. Field notes (hardware truth)
+
+Empirical findings on **our** device + the shipped `libmlhi_api_linux.a` that
+override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
+
+1. **`ml_GetAxisModes` segfaults the client.** Crashes inside the library's own
+   RPC argument serializer (`serialize_int` ← `dealwith_function_argument_in` ←
+   `invoke_remote_function`, see `seg_fault.txt`). Never call it; verify
+   constraints via the checked `ml_ConstrainAxis` return codes instead.
+2. **Not Yet Implemented** (per the manual's own Todo list): `ml_SetFrame`,
+   `ml_GetFrame`, `ml_SetGainVecGrasp`, `ml_GetGainVecGrasp`, and
+   `ml_SetDesiredPosition`'s boundary validation.
+3. **Gravity feed-forward is open-loop.** `ml_FindGravity` calibrates at the
+   center pose; coil force constants change with flotor position, so FF alone
+   cannot hover the flotor — something closed-loop (always-on servo, or walls
+   to rest on) must hold it. A deliberate FF deficit (bunny's `z − 1 N` mass
+   bias) is only safe with the always-on servo carrying it.
+4. **A fault cuts ALL forces** and the flotor drops dead until
+   `ml_ResetFault` + re-takeoff (this driver instead fails fast: log dump +
+   `exit(1)`). `SENSOR_OUT_OF_RANGE` is the one we hit in practice — from tilt.
+5. **The rotational sensing envelope is anisotropic.** Side tilt survived to a
+   5° constraint wall; toward/away tilt faulted `SENSOR_OUT_OF_RANGE` before
+   5°. Tilt constraint walls must sit *inside* the sensing range (driver uses
+   ±3° tilt / ±5° yaw).
+6. **Rotation index mapping is unresolved in the docs** (§2). Determine it
+   empirically with the driver's `[HapticDriver rot]` printout before trusting
+   any values[3..5] interpretation.
+7. **Boundary/constrained gainsets matter.** Their forces are what catch a
+   falling or over-rotated flotor; controller defaults are underdamped —
+   configure them explicitly (bunny uses p=12500-15000, d=58-60 walls).
