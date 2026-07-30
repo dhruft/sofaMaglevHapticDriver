@@ -3,58 +3,60 @@
 #include "SubsteppedAnimationLoop.h"
 #include "VelocityBiasedDistance.h"
 
-using sofa::component::controller::SOFAHapticDevice;
+// Modern (v24.12+) plugin registration: components are registered through the
+// registerObjects() entrypoint, which the PluginManager calls exactly once.
+// Registering inside initExternalModule() (the old style) made every extra
+// load of the .so re-register -> "Class already registered" warnings and a
+// "No component has been registered" complaint from RequiredPlugin.
 
 extern "C" {
 
-    // This is the function SOFA looks for
-    void initExternalModule()
+    SOFA_EXPORT_DYNAMIC_LIBRARY void initExternalModule()
     {
-        // You can print a message to confirm it loaded
-        printf("HapticDriver Plugin Loaded!\n");
-        
-        // MANUALLY REGISTER THE CLASS HERE
-        // This cannot be optimized away by the compiler
-        int err = sofa::core::RegisterObject("Custom Haptic Device Driver")
-            .add< sofa::component::controller::SOFAHapticDevice >() // Ensure namespace matches exactly
-            .addAlias("MyHapticDriver")
-            .addAlias("HapticDriver");
-            
-        // Just to be sure, print if it worked (err is usually the class ID)
-        printf("Registered SOFAHapticDevice with ID: %d\n", err);
-
-        int err2 = sofa::core::RegisterObject("FreeMotionAnimationLoop with physics substeps (anti-tunneling)")
-            .add< sofa::component::animationloop::SubsteppedAnimationLoop >();
-        printf("Registered SubsteppedAnimationLoop with ID: %d\n", err2);
-
-        int err3 = sofa::core::RegisterObject("LocalMinDistance that reaches further along the tool's travel direction")
-            .add< sofa::component::collision::detection::intersection::VelocityBiasedDistance >();
-        printf("Registered VelocityBiasedDistance with ID: %d\n", err3);
+        static bool first = true;
+        if (first)
+        {
+            first = false;
+            printf("HapticDriver Plugin Loaded!\n");
+        }
     }
 
-    const char* getModuleName()
+    SOFA_EXPORT_DYNAMIC_LIBRARY void registerObjects(sofa::core::ObjectFactory* factory)
+    {
+        factory->registerObjects(sofa::core::ObjectRegistrationData("Custom Haptic Device Driver")
+            .add< sofa::component::controller::SOFAHapticDevice >()
+            .addAlias("MyHapticDriver")
+            .addAlias("HapticDriver"));
+
+        factory->registerObjects(sofa::core::ObjectRegistrationData("FreeMotionAnimationLoop with physics substeps (anti-tunneling)")
+            .add< sofa::component::animationloop::SubsteppedAnimationLoop >());
+
+        factory->registerObjects(sofa::core::ObjectRegistrationData("LocalMinDistance that reaches further along the tool's travel direction")
+            .add< sofa::component::collision::detection::intersection::VelocityBiasedDistance >());
+    }
+
+    SOFA_EXPORT_DYNAMIC_LIBRARY const char* getModuleName()
     {
         return "HapticDriver";
     }
 
-    const char* getModuleVersion()
+    SOFA_EXPORT_DYNAMIC_LIBRARY const char* getModuleVersion()
     {
         return "0.1";
     }
 
-    const char* getModuleLicense()
+    SOFA_EXPORT_DYNAMIC_LIBRARY const char* getModuleLicense()
     {
         return "LGPL";
     }
 
-    const char* getModuleDescription()
+    SOFA_EXPORT_DYNAMIC_LIBRARY const char* getModuleDescription()
     {
         return "A custom driver for magnetic levitation haptics";
     }
 
-    const char* getModuleComponentList()
+    SOFA_EXPORT_DYNAMIC_LIBRARY const char* getModuleComponentList()
     {
-        // This is just for information/GUI help
-        return "SOFAHapticDevice";
+        return "SOFAHapticDevice,SubsteppedAnimationLoop,VelocityBiasedDistance";
     }
 }

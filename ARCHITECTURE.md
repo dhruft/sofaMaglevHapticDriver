@@ -161,10 +161,23 @@ Why this beats raw force commands:
 - **Bounded failure** — max offset is 8 N / 4000 = **2 mm**, so a stale command
   can never fling the flotor across its 12 mm workspace.
 
-Rotation axes get soft holding gains (p=10, d=0.4, desrot=0) to keep the handle
-level. Every axis carries the calibrated gravity feed-forward (`ml_FindGravity`,
-with `gravity.z − 1.0` to give the tool ~1 N of perceived mass). **Torques from
-the wrench are computed but not rendered** (see the post-mortem below).
+Rotation axes hold the handle level with bunny's touch-mode gains — tilt
+(axes 3,4) p=50, yaw p=10, all d=0.4: tilt is held stiff because tilting swings
+the LED spots off the lat cells → `SENSOR_OUT_OF_RANGE` fault → the controller
+cuts **all** forces (hardware-verified failure mode). A `ml_ConstrainAxis`
+travel guard backs this up: ±3° on the tilt axes, ±5° on yaw — per-axis because
+testing showed the sensing envelope is **anisotropic** (side tilt survived to a
+5° wall; toward/away tilt faulted before 5°, so its wall must sit inside the
+sensing range). Constraint returns are checked and the resulting axis modes are
+printed at startup. Every axis carries the calibrated gravity feed-forward
+(`ml_FindGravity`, with `gravity.z − 1.0` to give the tool ~1 N of perceived
+mass). **Torques from the wrench are computed but not rendered** (see the
+post-mortem below).
+
+**Fault policy: fail fast.** On any controller fault the driver stops the tick,
+prints the decoded fault, dumps `haptic_log.csv`, and `exit(1)`s — a faulted
+controller ignores all force commands, so continuing would only run a zombie
+session (this is also bunny's policy for fatal device errors).
 
 ### Post-mortem: why the gains must stay always-on (failed gating experiment)
 
@@ -329,8 +342,9 @@ for deformables/grazing (where the proxy doesn't pin). Data: `lookAhead`,
 **Start** (`SOFAHapticDevice::init` → `StartHaptics`):
 connect → register button callback → `ml_Takeoff` (levitate to center) →
 boundary radius 12 mm → gravity calibration (`FindGravity`, z−1, `DefyGravity`;
-result printed) → fault callback (prints decoded controller faults — the
-"forces went dead" tell) →
+result printed) → rotational travel guard (±3° tilt / ±5° yaw, CONSTRAINED
+gainset; returns checked, axis modes printed) → fault callback (fail-fast:
+decoded fault → log dump → `exit(1)`) →
 register 1 kHz tick → speed limits (10 m/s trans, 50 rad/s rot).
 
 **Stop** (`cleanup`/destructor → `StopHaptics`):
@@ -352,6 +366,9 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Viscous damping | `damping` (0.01) | Software term on top of the servo D-gain |
 | Force clamp | ±8 N/axis | Hardware safety; caps despos offset at 2 mm |
 | Rendering stiffness | k=4000, d=30 (always on) | The PD spring that realizes the force — and the flotor's stability when released (§6 post-mortem) |
+| Attitude hold | p=50/50/10, d=0.4 | Keep the LED spots on the lat cells (tilt ⇒ SENSOR_OUT_OF_RANGE) |
+| Rotational travel guard | ±3° tilt / ±5° yaw | `ml_ConstrainAxis` walls inside the anisotropic sensing envelope |
+| Fault policy | log dump + `exit(1)` | A faulted controller ignores all forces — never run a zombie session |
 | Boundary radius | 12 mm | Workspace constraint on the flotor |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |
 | Triple buffer | `mCP[3]` | Lock-free-ish LCP handoff between threads |

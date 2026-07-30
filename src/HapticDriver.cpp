@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include "SOFAHapticDevice.h"
 #include <chrono>
@@ -51,6 +52,22 @@ double Clamp(double val, double max) {
     return val;
 }
 
+// --- HELPER: Dump the tick log to disk (normal shutdown AND fault exit) ---
+static void DumpHapticLog() {
+    // Using a hardcoded path for SSH reliability
+    std::ofstream outFile("haptic_log.csv");
+    if (outFile.is_open()) {
+        outFile << "Time,ForceNorm,dampedForceNorm,clampedForceNorm\n";
+        for (const auto& e : g_logBuffer) {
+            outFile << e.timestamp << "," << e.rawForceNorm << ","  << e.dampedForceNorm << "," << e.clampedForceNorm << "\n";
+        }
+        outFile.close();
+        printf("Log saved: %zu entries.\n", g_logBuffer.size());
+    } else {
+        printf("Failed to open haptic_log.csv for writing.\n");
+    }
+}
+
 // --- BUTTON CALLBACK ---
 int button_callback(ml_device_handle_t dev, ml_button_t butt) {
     g_btn1.store(butt.left);
@@ -60,21 +77,29 @@ int button_callback(ml_device_handle_t dev, ml_button_t butt) {
 
 // --- FAULT CALLBACK ---
 // A fault (overspeed, sensor out of range, coil overtemp/overcurrent) makes the
-// controller shut down ALL forces -- the "flotor drops and feedback goes dead"
-// failure mode. Print it loudly so the cause is visible in the runSofa console.
+// controller shut down ALL forces. There is no useful session to continue after
+// that -- the flotor is down and every force command is ignored -- so fail fast:
+// dump the log and terminate instead of running as a zombie (user decision;
+// bunny exits on fatal device errors the same way).
 int fault_callback(ml_device_handle_t dev, ml_fault_t fault) {
     if (fault.value == 0) {
         printf("[HapticDriver] controller fault CLEARED\n");
-    } else {
-        printf("[HapticDriver] controller FAULT 0x%x:%s%s%s%s (all forces shut down)\n",
-               fault.value,
-               (fault.value & ML_FAULT_TYPE_SENSOR_OUT_OF_RANGE) ? " SENSOR_OUT_OF_RANGE" : "",
-               (fault.value & ML_FAULT_TYPE_COIL_OVERTEMP)       ? " COIL_OVERTEMP" : "",
-               (fault.value & ML_FAULT_TYPE_COIL_OVERCURRENT)    ? " COIL_OVERCURRENT" : "",
-               (fault.value & ML_FAULT_TYPE_FLOTOR_OVERSPEED)    ? " FLOTOR_OVERSPEED" : "");
+        fflush(stdout);
+        return 0;
     }
+
+    g_running = false; // stop the tick body immediately
+
+    printf("[HapticDriver] controller FAULT 0x%x:%s%s%s%s (all forces shut down)\n",
+           fault.value,
+           (fault.value & ML_FAULT_TYPE_SENSOR_OUT_OF_RANGE) ? " SENSOR_OUT_OF_RANGE" : "",
+           (fault.value & ML_FAULT_TYPE_COIL_OVERTEMP)       ? " COIL_OVERTEMP" : "",
+           (fault.value & ML_FAULT_TYPE_COIL_OVERCURRENT)    ? " COIL_OVERCURRENT" : "",
+           (fault.value & ML_FAULT_TYPE_FLOTOR_OVERSPEED)    ? " FLOTOR_OVERSPEED" : "");
+    printf("[HapticDriver] terminating - restart runSofa and re-launch the scene\n");
+    DumpHapticLog();
     fflush(stdout);
-    return 0;
+    exit(1);
 }
 
 int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
@@ -178,11 +203,13 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     despos.values[1] = raw_y + (fy / k);
     despos.values[2] = raw_z + (fz / k);
 
-    // Orientation holding
-    for (int i=3; i<6; i++) {
-        gains.values[i].p = 10.0;
-        gains.values[i].d = 0.40;
-    }
+    // Orientation holding -- bunny touch-mode values (bunny.cpp:1369-1371):
+    // tilt (axes 3,4) is held 5x stiffer than yaw because tilt excursions swing
+    // the LED spots off the lat cells -> SENSOR_OUT_OF_RANGE fault -> all forces
+    // cut. Yaw does not threaten sensing, so it stays soft.
+    gains.values[3].p = 50.0; gains.values[3].d = 0.40;
+    gains.values[4].p = 50.0; gains.values[4].d = 0.40;
+    gains.values[5].p = 10.0; gains.values[5].d = 0.40;
 
     auto currentTime = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> elapsed = currentTime - g_startTime;
@@ -262,9 +289,30 @@ int StartHaptics() {
     constrained_gains.values[5].p = 15; constrained_gains.values[5].d = 0.15;
     ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_CONSTRAINED, constrained_gains);
 
-    const float ROT_LIMIT = 0.0872664626f; // 5 deg, bunny's AXIS_SIZE
-    for (int i = 3; i < 6; i++)
-        ml_ConstrainAxis(device_hdl, (ml_axis_index_t)i, -ROT_LIMIT, ROT_LIMIT);
+    // Limits are per-axis: hardware testing showed the toward/away tilt loses
+    // optical sensing BEFORE a 5 deg wall can engage (side tilt clamped fine,
+    // the other tilt faulted SENSOR_OUT_OF_RANGE) -- the sensing envelope is
+    // anisotropic, so the tilt walls must sit inside it. Yaw keeps bunny's 5 deg.
+    const float ROT_LIMIT_TILT = 0.0524f;      // 3 deg (axes 3,4)
+    const float ROT_LIMIT_YAW  = 0.0872664626f; // 5 deg, bunny's AXIS_SIZE (axis 5)
+    for (int i = 3; i < 6; i++) {
+        const float lim = (i == 5) ? ROT_LIMIT_YAW : ROT_LIMIT_TILT;
+        const int cres = ml_ConstrainAxis(device_hdl, (ml_axis_index_t)i, -lim, lim);
+        if (cres != ML_STATUS_OK)
+            printf("[HapticDriver] ml_ConstrainAxis(axis %d) FAILED (%d) - no travel guard on that axis!\n", i, cres);
+    }
+
+    // Read back and print the axis modes so a silently-missing constraint is
+    // visible in the console (expect axes 3-5 = 2 (CONSTRAINED), 0-2 = 0 (NORMAL)).
+    ml_axis_mode_vec_t modes;
+    if (ml_GetAxisModes(device_hdl, &modes) == ML_STATUS_OK) {
+        printf("[HapticDriver] axis modes: %d %d %d | %d %d %d (0=NORMAL 1=LOCKED 2=CONSTRAINED)\n",
+               modes.axis_mode[0], modes.axis_mode[1], modes.axis_mode[2],
+               modes.axis_mode[3], modes.axis_mode[4], modes.axis_mode[5]);
+    } else {
+        printf("[HapticDriver] ml_GetAxisModes FAILED\n");
+    }
+    fflush(stdout);
 
     // 5. Start Loop (g_running must be set before the tick is registered)
     g_running = true;
@@ -290,18 +338,7 @@ int StopHaptics() {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
     // 3. WRITE LOG TO DISK
-    // Using a hardcoded path for SSH reliability
-    std::ofstream outFile("haptic_log.csv");
-    if (outFile.is_open()) {
-        outFile << "Time,ForceNorm,dampedForceNorm,clampedForceNorm\n";
-        for (const auto& e : g_logBuffer) {
-            outFile << e.timestamp << "," << e.rawForceNorm << ","  << e.dampedForceNorm << "," << e.clampedForceNorm << "\n";
-        }
-        outFile.close();
-        printf("Log saved: %zu entries.\n", g_logBuffer.size());
-    } else {
-        printf("Failed to open haptic_log.csv for writing.\n");
-    }
+    DumpHapticLog();
 
     // 1. Stop the User Input
     ml_UnregisterCallbackButtonPressed(device_hdl);
