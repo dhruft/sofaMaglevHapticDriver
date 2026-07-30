@@ -219,8 +219,9 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
    `SENSOR_OUT_OF_RANGE`) even with position and tilt each inside their
    per-axis limits — and `ml_ConstrainAxis` limits are static scalars, so the
    controller **cannot** express the needed coupled constraint. The driver
-   enforces it in the 1 kHz tick instead: tilt allowance tapers from 6° (inside
-   6 mm radius) to 1.5° (at the 12 mm rim); see `ARCHITECTURE.md` §6. Earlier
+   enforces it in the 1 kHz tick instead: tilt allowance tapers from 4°
+   (inside 6 mm radius) to **0°** at 11.5 mm — held level at and past that
+   radius; see `ARCHITECTURE.md` §6. Earlier
    "anisotropic sensing envelope" observations (toward/away tilt faulting
    before 5°) happened a few mm off-center and are at least partly this
    mechanical coupling, not purely optical range.
