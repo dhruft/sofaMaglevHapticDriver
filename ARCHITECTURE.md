@@ -161,10 +161,12 @@ Why this beats raw force commands:
 - **Bounded failure** — max offset is 8 N / 4000 = **2 mm**, so a stale command
   can never fling the flotor across its 12 mm workspace.
 
-Rotation axes hold the handle level with bunny's touch-mode gains — tilt
-(axes 3,4) p=50, yaw p=10, all d=0.4: tilt is held stiff because tilting swings
+Rotation axes hold the handle level — **debug config: all three soft (p=10,
+d=0.4)** so the tilt envelopes can be probed like yaw's was. The production
+setting is bunny's touch-mode 50/50/10: tilt held stiff because tilting swings
 the LED spots off the lat cells → `SENSOR_OUT_OF_RANGE` fault → the controller
-cuts **all** forces (hardware-verified failure mode). A **two-layer rotational
+cuts **all** forces (hardware-verified failure mode); restore it once the
+per-axis envelopes are mapped. A **two-layer rotational
 travel guard** backs this up (debug config: ±6° on all three rotational axes,
 `ROT_LIMIT`): (1) controller-side `ml_ConstrainAxis` walls with a stiff damped
 CONSTRAINED gainset (p=200, d=0.5), and (2) a per-tick software wall that
@@ -376,7 +378,7 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Viscous damping | `damping` (0.01) | Software term on top of the servo D-gain |
 | Force clamp | ±8 N/axis | Hardware safety; caps despos offset at 2 mm |
 | Rendering stiffness | k=4000, d=30 (always on) | The PD spring that realizes the force — and the flotor's stability when released (§6 post-mortem) |
-| Attitude hold | p=50/50/10, d=0.4 | Keep the LED spots on the lat cells (tilt ⇒ SENSOR_OUT_OF_RANGE) |
+| Attitude hold | p=10 all axes (debug; production 50/50/10) | Keep the LED spots on the lat cells (tilt ⇒ SENSOR_OUT_OF_RANGE) |
 | Rotational travel guard | ±6° all rot axes (debug) | Two layers: `ml_ConstrainAxis` walls (p=200) + per-tick software wall (p=300, despos clamp) + 50 Hz `[rot]` trace |
 | Fault policy | log dump + `exit(1)` | A faulted controller ignores all forces — never run a zombie session |
 | Boundary radius | 12 mm | Workspace constraint on the flotor |

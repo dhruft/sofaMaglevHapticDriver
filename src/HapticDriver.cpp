@@ -224,12 +224,16 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     despos.values[1] = raw_y + (fy / k);
     despos.values[2] = raw_z + (fz / k);
 
-    // Orientation holding -- bunny touch-mode values (bunny.cpp:1369-1371):
-    // tilt (axes 3,4) is held 5x stiffer than yaw because tilt excursions swing
-    // the LED spots off the lat cells -> SENSOR_OUT_OF_RANGE fault -> all forces
-    // cut. Yaw does not threaten sensing, so it stays soft.
-    gains.values[3].p = 50.0; gains.values[3].d = 0.40;
-    gains.values[4].p = 50.0; gains.values[4].d = 0.40;
+    // Orientation holding -- DEBUG CONFIG: all three rotational axes soft
+    // (p=10, same as yaw) so the tilts move as freely as yaw and their true
+    // sensing envelopes can be probed against the +-6 deg walls.
+    // WARNING: the stiff tilt hold (p=50, bunny touch-mode) was the crash
+    // protection -- prior testing showed the toward/away tilt loses sensing
+    // before ~5 deg, so expect SENSOR_OUT_OF_RANGE *before* that axis's wall
+    // engages. Probe SLOWLY; fail-fast + the 50 Hz [rot] trace record the
+    // exact die angle. Restore 50/50/10 once the envelopes are mapped.
+    gains.values[3].p = 10.0; gains.values[3].d = 0.40;
+    gains.values[4].p = 10.0; gains.values[4].d = 0.40;
     gains.values[5].p = 10.0; gains.values[5].d = 0.40;
 
     // HARD ROTATIONAL LIMIT -- software layer, runs EVERY tick, independent of
