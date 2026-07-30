@@ -164,13 +164,22 @@ Why this beats raw force commands:
 Rotation axes hold the handle level with bunny's touch-mode gains — tilt
 (axes 3,4) p=50, yaw p=10, all d=0.4: tilt is held stiff because tilting swings
 the LED spots off the lat cells → `SENSOR_OUT_OF_RANGE` fault → the controller
-cuts **all** forces (hardware-verified failure mode). A `ml_ConstrainAxis`
-travel guard backs this up: ±3° on the tilt axes, ±5° on yaw — per-axis because
-testing showed the sensing envelope is **anisotropic** (side tilt survived to a
-5° wall; toward/away tilt faulted before 5°, so its wall must sit inside the
-sensing range). Constraint returns are checked and the applied limits printed at
-startup. (Do **not** verify via `ml_GetAxisModes`: it segfaults inside this
-client library's own RPC serializer — see §12.) Every axis carries the calibrated gravity feed-forward
+cuts **all** forces (hardware-verified failure mode). A **two-layer rotational
+travel guard** backs this up (debug config: ±6° on all three rotational axes,
+`ROT_LIMIT`): (1) controller-side `ml_ConstrainAxis` walls with a stiff damped
+CONSTRAINED gainset (p=200, d=0.5), and (2) a per-tick software wall that
+unconditionally clamps every commanded desired rotation to ±`ROT_LIMIT` and, if
+the *measured* rotation exceeds it, pins that axis's servo target at the limit
+with emergency gains (p=300) — total torque saturates at the coil current
+limits. A 50 Hz `[rot]` attitude/position trace runs continuously as a flight
+recorder, and the fault handler prints the last pose, so the exact angle where
+the sensing envelope dies is captured. **Physics caveat:** testing showed the
+envelope is *anisotropic* — toward/away tilt loses sensing before ~5°, so on
+that axis the 6° wall sits outside the envelope and *cannot* engage before the
+fault; once sensing is lost no software can push back. Constraint returns are
+checked and the applied limits printed at startup. (Do **not** verify via
+`ml_GetAxisModes`: it segfaults inside this client library's own RPC
+serializer — see §12.) Every axis carries the calibrated gravity feed-forward
 (`ml_FindGravity`, with `gravity.z − 1.0` to give the tool ~1 N of perceived
 mass). **Torques from the wrench are computed but not rendered** (see the
 post-mortem below).
@@ -343,7 +352,7 @@ for deformables/grazing (where the proxy doesn't pin). Data: `lookAhead`,
 **Start** (`SOFAHapticDevice::init` → `StartHaptics`):
 connect → register button callback → `ml_Takeoff` (levitate to center) →
 boundary radius 12 mm → gravity calibration (`FindGravity`, z−1, `DefyGravity`;
-result printed) → rotational travel guard (±3° tilt / ±5° yaw, CONSTRAINED
+result printed) → rotational travel guard (±6° all rot axes, CONSTRAINED
 gainset; returns checked, limits printed) → fault callback (fail-fast:
 decoded fault → log dump → `exit(1)`) →
 register 1 kHz tick → speed limits (10 m/s trans, 50 rad/s rot).
@@ -368,7 +377,7 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Force clamp | ±8 N/axis | Hardware safety; caps despos offset at 2 mm |
 | Rendering stiffness | k=4000, d=30 (always on) | The PD spring that realizes the force — and the flotor's stability when released (§6 post-mortem) |
 | Attitude hold | p=50/50/10, d=0.4 | Keep the LED spots on the lat cells (tilt ⇒ SENSOR_OUT_OF_RANGE) |
-| Rotational travel guard | ±3° tilt / ±5° yaw | `ml_ConstrainAxis` walls inside the anisotropic sensing envelope |
+| Rotational travel guard | ±6° all rot axes (debug) | Two layers: `ml_ConstrainAxis` walls (p=200) + per-tick software wall (p=300, despos clamp) + 50 Hz `[rot]` trace |
 | Fault policy | log dump + `exit(1)` | A faulted controller ignores all forces — never run a zombie session |
 | Boundary radius | 12 mm | Workspace constraint on the flotor |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |

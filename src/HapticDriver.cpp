@@ -18,6 +18,19 @@ const double DEVICE_RADIUS = 0.012; // 12mm workspace
 const double MAX_FORCE = 8.0;       // Safety clamp (Newtons)
 const double STIFFNESS_MAX = 4000.0; // Max stiffness for force rendering
 
+// HARD rotational limit, all three rotational axes (debug config: +-6 deg).
+// Enforced in TWO independent layers: the controller-side ml_ConstrainAxis
+// walls (CONSTRAINED gainset) AND a per-tick software wall in tick_callback
+// that (a) clamps every commanded desired rotation to +-ROT_LIMIT and
+// (b) drives any measured excursion back with emergency gains. Beyond the
+// optical sensing envelope no enforcement is physically possible (the
+// controller goes blind -> SENSOR_OUT_OF_RANGE cuts all forces) -- the
+// 50 Hz [rot] trace below exists to capture exactly where that happens.
+const double ROT_LIMIT = 0.1047198;  // 6 deg, radians
+const double RAD2DEG   = 57.29577951;
+const double ROT_WALL_P = 300.0;     // emergency software-wall stiffness (Nm/rad)
+const double ROT_WALL_D = 1.0;       //   and damping (Nms/rad)
+
 // --- SHARED MEMORY (Thread Safe) ---
 std::atomic<double> g_posX(0), g_posY(0), g_posZ(0);
 std::atomic<double> g_rotX(0), g_rotY(0), g_rotZ(0);
@@ -96,6 +109,14 @@ int fault_callback(ml_device_handle_t dev, ml_fault_t fault) {
            (fault.value & ML_FAULT_TYPE_COIL_OVERTEMP)       ? " COIL_OVERTEMP" : "",
            (fault.value & ML_FAULT_TYPE_COIL_OVERCURRENT)    ? " COIL_OVERCURRENT" : "",
            (fault.value & ML_FAULT_TYPE_FLOTOR_OVERSPEED)    ? " FLOTOR_OVERSPEED" : "");
+    // Attitude/position at (or just before) the fault, from the tick atomics --
+    // read together with the trailing [rot] trace lines to pin down the cause.
+    const double s = g_scale.load();
+    printf("[HapticDriver] last pose: rot=(%+.2f %+.2f %+.2f) deg  pos=(%+.1f %+.1f %+.1f) mm\n",
+           g_rotX.load()*RAD2DEG, g_rotY.load()*RAD2DEG, g_rotZ.load()*RAD2DEG,
+           (s != 0.0 ? g_posX.load()/s : 0.0)*1000.0,
+           (s != 0.0 ? g_posY.load()/s : 0.0)*1000.0,
+           (s != 0.0 ? g_posZ.load()/s : 0.0)*1000.0);
     printf("[HapticDriver] terminating - restart runSofa and re-launch the scene\n");
     DumpHapticLog();
     fflush(stdout);
@@ -211,6 +232,37 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     gains.values[4].p = 50.0; gains.values[4].d = 0.40;
     gains.values[5].p = 10.0; gains.values[5].d = 0.40;
 
+    // HARD ROTATIONAL LIMIT -- software layer, runs EVERY tick, independent of
+    // whether the controller-side ml_ConstrainAxis walls took effect:
+    //   (a) no commanded desired rotation may ever exceed +-ROT_LIMIT (clamped
+    //       here unconditionally, so no code path can command past it), and
+    //   (b) if the MEASURED rotation is beyond the limit, that axis switches to
+    //       emergency pushback: stiff servo target pinned AT the limit. This
+    //       adds to the CONSTRAINED wall; total torque saturates at the coil
+    //       current limits, which is everything the hardware has.
+    for (int i = 3; i < 6; i++) {
+        if (despos.values[i] >  ROT_LIMIT) despos.values[i] =  (float)ROT_LIMIT;
+        if (despos.values[i] < -ROT_LIMIT) despos.values[i] = -(float)ROT_LIMIT;
+
+        const double rot = pos_ptr->values[i];
+        if (rot > ROT_LIMIT || rot < -ROT_LIMIT) {
+            gains.values[i].p = ROT_WALL_P;
+            gains.values[i].d = ROT_WALL_D;
+            despos.values[i]  = (rot > 0) ? (float)ROT_LIMIT : -(float)ROT_LIMIT;
+        }
+    }
+
+    // Continuous attitude trace (every 20th tick = 50 Hz): the flight recorder
+    // for SENSOR_OUT_OF_RANGE. Read the last lines before a FAULT to see which
+    // axis and at what angle the sensing envelope actually dies.
+    static int rotTrace = 0;
+    if ((++rotTrace % 20) == 0) {
+        printf("[rot] r=(%+6.2f %+6.2f %+6.2f)deg  p=(%+6.1f %+6.1f %+6.1f)mm  limit=%.1f\n",
+               pos_ptr->values[3]*RAD2DEG, pos_ptr->values[4]*RAD2DEG, pos_ptr->values[5]*RAD2DEG,
+               raw_x*1000.0, raw_y*1000.0, raw_z*1000.0, ROT_LIMIT*RAD2DEG);
+        fflush(stdout);
+    }
+
     auto currentTime = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> elapsed = currentTime - g_startTime;
 
@@ -277,27 +329,31 @@ int StartHaptics() {
 
     // 4b. Rotational travel guard. Hard-rotating the flotor past its
     // sensing/actuation envelope collapses levitation (SENSOR_OUT_OF_RANGE
-    // fault -> all forces cut -> crash). Bunny constrains the rotational axes
-    // to +-5 deg in normal operation (bunny.cpp:1557-1560); do the same.
+    // fault -> all forces cut -> crash). Constrain the rotational axes like
+    // bunny does (bunny.cpp:1557-1560), at ROT_LIMIT.
     // NOTE: this is NOT the reverted translational-wall experiment -- inside
-    // these limits the rotational axes always run the p=10 level-hold servo,
-    // so there is no undamped side of the wall and no limit cycle; the wall
+    // these limits the rotational axes always run the level-hold servo, so
+    // there is no undamped side of the wall and no limit cycle; the wall
     // only adds a firm stop at the ends. Translational axes stay unconstrained.
+    // Stiff, damped CONSTRAINED wall (debug config: raised from bunny's p=50 so
+    // the wall is much harder to push through; total torque saturates at the
+    // coil current limits regardless of p).
     ml_gain_vec_t constrained_gains = {0};
-    constrained_gains.values[3].p = 50; constrained_gains.values[3].d = 0.15;
-    constrained_gains.values[4].p = 50; constrained_gains.values[4].d = 0.15;
-    constrained_gains.values[5].p = 15; constrained_gains.values[5].d = 0.15;
+    constrained_gains.values[3].p = 200; constrained_gains.values[3].d = 0.5;
+    constrained_gains.values[4].p = 200; constrained_gains.values[4].d = 0.5;
+    constrained_gains.values[5].p = 200; constrained_gains.values[5].d = 0.5;
     ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_CONSTRAINED, constrained_gains);
 
-    // Limits are per-axis: hardware testing showed the toward/away tilt loses
-    // optical sensing BEFORE a 5 deg wall can engage (side tilt clamped fine,
-    // the other tilt faulted SENSOR_OUT_OF_RANGE) -- the sensing envelope is
-    // anisotropic, so the tilt walls must sit inside it. Yaw keeps bunny's 5 deg.
-    const float ROT_LIMIT_TILT = 0.0524f;      // 3 deg (axes 3,4)
-    const float ROT_LIMIT_YAW  = 0.0872664626f; // 5 deg, bunny's AXIS_SIZE (axis 5)
+    // +-6 deg on ALL THREE rotational axes (debug config, per ROT_LIMIT above).
+    // WARNING (known from testing): the toward/away tilt loses optical sensing
+    // before ~5 deg, so on that axis the 6 deg wall sits OUTSIDE the sensing
+    // envelope and CANNOT engage before the fault -- no software can push back
+    // once the controller is blind. The 50 Hz [rot] trace in the tick captures
+    // the exact angle where it dies. The tick's software wall (ROT_WALL_P) is
+    // the second enforcement layer inside the envelope.
     for (int i = 3; i < 6; i++) {
-        const float lim = (i == 5) ? ROT_LIMIT_YAW : ROT_LIMIT_TILT;
-        const int cres = ml_ConstrainAxis(device_hdl, (ml_axis_index_t)i, -lim, lim);
+        const int cres = ml_ConstrainAxis(device_hdl, (ml_axis_index_t)i,
+                                          -(float)ROT_LIMIT, (float)ROT_LIMIT);
         if (cres != ML_STATUS_OK)
             printf("[HapticDriver] ml_ConstrainAxis(axis %d) FAILED (%d) - no travel guard on that axis!\n", i, cres);
     }
@@ -307,8 +363,8 @@ int StartHaptics() {
     // (serialize_int <- dealwith_function_argument_in <- invoke_remote_function,
     // see seg_fault.txt) -- same vintage as the "Not Yet Implemented" ml_GetFrame.
     // The checked ml_ConstrainAxis returns above are the constraint verification.
-    printf("[HapticDriver] rotational travel guard set: tilt +-%.1f deg, yaw +-%.1f deg\n",
-           ROT_LIMIT_TILT * 57.2958, ROT_LIMIT_YAW * 57.2958);
+    printf("[HapticDriver] rotational travel guard: +-%.1f deg on all rotational axes (wall p=%.0f + tick software wall p=%.0f)\n",
+           ROT_LIMIT * RAD2DEG, constrained_gains.values[3].p, ROT_WALL_P);
     fflush(stdout);
 
     // 5. Start Loop (g_running must be set before the tick is registered)

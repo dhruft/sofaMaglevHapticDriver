@@ -214,8 +214,10 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
    `exit(1)`). `SENSOR_OUT_OF_RANGE` is the one we hit in practice — from tilt.
 5. **The rotational sensing envelope is anisotropic.** Side tilt survived to a
    5° constraint wall; toward/away tilt faulted `SENSOR_OUT_OF_RANGE` before
-   5°. Tilt constraint walls must sit *inside* the sensing range (driver uses
-   ±3° tilt / ±5° yaw).
+   5°. A wall can only hold where sensing still works — outside the envelope
+   the controller is blind and no software can push back. (Driver debug config:
+   ±6° walls on all rotational axes, dual-layer, with a 50 Hz `[rot]` trace to
+   map exactly where each axis's envelope dies.)
 6. **Rotation index mapping is unresolved in the docs** (§2). Determine it
    empirically with the driver's `[HapticDriver rot]` printout before trusting
    any values[3..5] interpretation.
