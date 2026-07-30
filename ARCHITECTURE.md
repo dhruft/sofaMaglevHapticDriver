@@ -166,22 +166,44 @@ d=0.4)** so the tilt envelopes can be probed like yaw's was. The production
 setting is bunny's touch-mode 50/50/10: tilt held stiff because tilting swings
 the LED spots off the lat cells → `SENSOR_OUT_OF_RANGE` fault → the controller
 cuts **all** forces (hardware-verified failure mode); restore it once the
-per-axis envelopes are mapped. A **two-layer rotational
-travel guard** backs this up (debug config: ±6° on all three rotational axes,
+per-axis envelopes are mapped.
+
+**Axis mapping (hardware-confirmed, matches the enum):** `values[3]` =
+forward/back (toward/away) tilt about x, `values[4]` = side-to-side tilt
+about y, `values[5]` = clockwise/counterclockwise twist (yaw) about vertical.
+
+A **two-layer rotational travel guard** backs the hold up (debug config: ±6°,
 `ROT_LIMIT`): (1) controller-side `ml_ConstrainAxis` walls with a stiff damped
 CONSTRAINED gainset (p=200, d=0.5), and (2) a per-tick software wall that
-unconditionally clamps every commanded desired rotation to ±`ROT_LIMIT` and, if
+unconditionally clamps every commanded desired rotation to its limit and, if
 the *measured* rotation exceeds it, pins that axis's servo target at the limit
 with emergency gains (p=300) — total torque saturates at the coil current
 limits. A 50 Hz `[rot]` attitude/position trace runs continuously as a flight
-recorder, and the fault handler prints the last pose, so the exact angle where
-the sensing envelope dies is captured. **Physics caveat:** testing showed the
-envelope is *anisotropic* — toward/away tilt loses sensing before ~5°, so on
-that axis the 6° wall sits outside the envelope and *cannot* engage before the
-fault; once sensing is lost no software can push back. Constraint returns are
+recorder, and the fault handler prints the last pose. Constraint returns are
 checked and the applied limits printed at startup. (Do **not** verify via
 `ml_GetAxisModes`: it segfaults inside this client library's own RPC
-serializer — see §12.) Every axis carries the calibrated gravity feed-forward
+serializer — see §12.)
+
+**Coupled pose envelope (tilt vs. radius).** Hardware testing showed the real
+near-limit failure is *mechanical*: the flotor shell floats in a narrow stator
+air gap, translation consumes gap clearance, and tilt tips the shell rim into
+what's left — tilting while near the workspace rim grinds the flotor against
+the stator (and sometimes faults) even though position (<12 mm) and tilt (<6°)
+are each inside their per-axis limits. No set of independent per-axis limits
+can prevent this (bunny has the same blind spot — `bunny.cpp:790` "todo:
+constrain the box as well" — and `ml_ConstrainAxis` limits are static
+scalars), so the tick's software wall uses a **dynamic tilt limit**: full
+`ROT_LIMIT` inside `TILT_FREE_R` (6 mm), tapering linearly to `TILT_MIN`
+(1.5°) at the 12 mm rim. Attitude yields, translation stays free — drifting
+outward while tilted levels the handle instead of grinding. Yaw is exempt
+(twist doesn't tip the rim into the gap; 6.16° yaw is proven safe). The
+`[rot]` trace prints `|p|` and the live `allow` limit plus a `*` when a tilt
+wall is engaged, so any remaining contact event yields the exact (radius,
+tilt, allowance) triple for retuning. Escalation lever if leveling alone is
+not enough: also push the *position* inward when tilted (a radial despos
+clamp through the k=4000 servo) — not implemented in v1.
+
+Every axis carries the calibrated gravity feed-forward
 (`ml_FindGravity`, with `gravity.z − 1.0` to give the tool ~1 N of perceived
 mass). **Torques from the wrench are computed but not rendered** (see the
 post-mortem below).
@@ -380,6 +402,7 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Rendering stiffness | k=4000, d=30 (always on) | The PD spring that realizes the force — and the flotor's stability when released (§6 post-mortem) |
 | Attitude hold | p=10 all axes (debug; production 50/50/10) | Keep the LED spots on the lat cells (tilt ⇒ SENSOR_OUT_OF_RANGE) |
 | Rotational travel guard | ±6° all rot axes (debug) | Two layers: `ml_ConstrainAxis` walls (p=200) + per-tick software wall (p=300, despos clamp) + 50 Hz `[rot]` trace |
+| Coupled pose envelope | tilt limit 6°→1.5° over radius 6→12 mm | Translation + tilt share the stator air gap — stops the flotor grinding the stator near the rim (§6) |
 | Fault policy | log dump + `exit(1)` | A faulted controller ignores all forces — never run a zombie session |
 | Boundary radius | 12 mm | Workspace constraint on the flotor |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |

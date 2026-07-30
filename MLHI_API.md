@@ -33,10 +33,10 @@ GetFrame are Not Yet Implemented** in this API version.
 **Rotation naming (manual §1.3):** positive roll φ about **y**, pitch θ about
 **x**, yaw ψ about **z**. But the axis enum says index 3 = "X rotation" =
 `ML_AXIS_PITCH`, index 4 = "Y rotation" = `ML_AXIS_ROLL` — while the position
-docs list arrays as `[x, y, z, roll, pitch, yaw]`. **The manual contradicts
-itself about whether `values[3]` is roll-about-y or pitch-about-x.** Bunny
-treats `values[3..5]` as rotations about x/y/z respectively; verify empirically
-(the driver's `[HapticDriver rot]` printout exists for this).
+docs list arrays as `[x, y, z, roll, pitch, yaw]`. The manual contradicts
+itself about whether `values[3]` is roll-about-y or pitch-about-x — but the
+question is **resolved on hardware** (field note 6): `values[3..5]` are
+rotations about x/y/z respectively, exactly as bunny treats them.
 
 Units (SI throughout): force N, torque N·m, length m, angle rad, time s,
 temperature °C, potential V, current A. Gains: translational `P(N/m)
@@ -212,15 +212,22 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
 4. **A fault cuts ALL forces** and the flotor drops dead until
    `ml_ResetFault` + re-takeoff (this driver instead fails fast: log dump +
    `exit(1)`). `SENSOR_OUT_OF_RANGE` is the one we hit in practice — from tilt.
-5. **The rotational sensing envelope is anisotropic.** Side tilt survived to a
-   5° constraint wall; toward/away tilt faulted `SENSOR_OUT_OF_RANGE` before
-   5°. A wall can only hold where sensing still works — outside the envelope
-   the controller is blind and no software can push back. (Driver debug config:
-   ±6° walls on all rotational axes, dual-layer, with a 50 Hz `[rot]` trace to
-   map exactly where each axis's envelope dies.)
-6. **Rotation index mapping is unresolved in the docs** (§2). Determine it
-   empirically with the driver's `[HapticDriver rot]` printout before trusting
-   any values[3..5] interpretation.
+5. **Tilt + translation = mechanical stator contact.** The flotor shell and
+   stator share one narrow air gap: translation consumes gap clearance and
+   tilt tips the shell rim into what's left. Tilting near the workspace rim
+   *grinds the flotor on the stator* (audible; sometimes ends in
+   `SENSOR_OUT_OF_RANGE`) even with position and tilt each inside their
+   per-axis limits — and `ml_ConstrainAxis` limits are static scalars, so the
+   controller **cannot** express the needed coupled constraint. The driver
+   enforces it in the 1 kHz tick instead: tilt allowance tapers from 6° (inside
+   6 mm radius) to 1.5° (at the 12 mm rim); see `ARCHITECTURE.md` §6. Earlier
+   "anisotropic sensing envelope" observations (toward/away tilt faulting
+   before 5°) happened a few mm off-center and are at least partly this
+   mechanical coupling, not purely optical range.
+6. **Rotation index mapping — hardware-confirmed, the enum is correct:**
+   `values[3]` = forward/back (toward/away) tilt (X_ROT), `values[4]` =
+   side-to-side tilt (Y_ROT), `values[5]` = clockwise/counterclockwise twist
+   about vertical (Z_ROT).
 7. **Boundary/constrained gainsets matter.** Their forces are what catch a
    falling or over-rotated flotor; controller defaults are underdamped —
    configure them explicitly (bunny uses p=12500-15000, d=58-60 walls).

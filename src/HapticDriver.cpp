@@ -31,6 +31,17 @@ const double RAD2DEG   = 57.29577951;
 const double ROT_WALL_P = 300.0;     // emergency software-wall stiffness (Nm/rad)
 const double ROT_WALL_D = 1.0;       //   and damping (Nms/rad)
 
+// Coupled pose envelope: translation and tilt consume the SAME stator air-gap
+// clearance, so the tilt allowance must shrink as the flotor leaves center --
+// hardware testing showed the flotor grinds the stator when tilted near the
+// workspace rim even though position (<12mm) and tilt (<6deg) are each within
+// their per-axis limits. Per-tick in tick_callback the tilt-axis wall limit
+// tapers linearly from ROT_LIMIT (inside TILT_FREE_R) down to TILT_MIN (at
+// DEVICE_RADIUS). Yaw (axis 5) is exempt: spinning about vertical does not
+// tip the rim into the gap, and 6.16 deg yaw is proven safe on hardware.
+const double TILT_FREE_R = 0.006;    // m: full ROT_LIMIT tilt inside this radius
+const double TILT_MIN    = 0.0262;   // rad (1.5 deg): tilt still allowed at the rim
+
 // --- SHARED MEMORY (Thread Safe) ---
 std::atomic<double> g_posX(0), g_posY(0), g_posZ(0);
 std::atomic<double> g_rotX(0), g_rotY(0), g_rotZ(0);
@@ -238,32 +249,50 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
 
     // HARD ROTATIONAL LIMIT -- software layer, runs EVERY tick, independent of
     // whether the controller-side ml_ConstrainAxis walls took effect:
-    //   (a) no commanded desired rotation may ever exceed +-ROT_LIMIT (clamped
+    //   (a) no commanded desired rotation may ever exceed its limit (clamped
     //       here unconditionally, so no code path can command past it), and
     //   (b) if the MEASURED rotation is beyond the limit, that axis switches to
     //       emergency pushback: stiff servo target pinned AT the limit. This
     //       adds to the CONSTRAINED wall; total torque saturates at the coil
     //       current limits, which is everything the hardware has.
+    // The tilt axes (3,4) use the DYNAMIC coupled-envelope limit tiltAllow
+    // (shrinks with radius, see constants above); yaw (5) keeps the static
+    // ROT_LIMIT. ml_ConstrainAxis stays at the static +-ROT_LIMIT outer wall
+    // on all three -- the controller cannot express the coupling, so this
+    // 1 kHz layer is the only place it can live.
+    const double r3 = sqrt(raw_x*raw_x + raw_y*raw_y + raw_z*raw_z);
+    double tiltAllow = ROT_LIMIT;
+    if (r3 > TILT_FREE_R) {
+        double s = (r3 - TILT_FREE_R) / (DEVICE_RADIUS - TILT_FREE_R);
+        if (s > 1.0) s = 1.0;
+        tiltAllow = ROT_LIMIT + (TILT_MIN - ROT_LIMIT) * s;
+    }
+    bool coupledWallOn = false;
     for (int i = 3; i < 6; i++) {
-        if (despos.values[i] >  ROT_LIMIT) despos.values[i] =  (float)ROT_LIMIT;
-        if (despos.values[i] < -ROT_LIMIT) despos.values[i] = -(float)ROT_LIMIT;
+        const double lim = (i == 5) ? ROT_LIMIT : tiltAllow;
+        if (despos.values[i] >  lim) despos.values[i] =  (float)lim;
+        if (despos.values[i] < -lim) despos.values[i] = -(float)lim;
 
         const double rot = pos_ptr->values[i];
-        if (rot > ROT_LIMIT || rot < -ROT_LIMIT) {
+        if (rot > lim || rot < -lim) {
             gains.values[i].p = ROT_WALL_P;
             gains.values[i].d = ROT_WALL_D;
-            despos.values[i]  = (rot > 0) ? (float)ROT_LIMIT : -(float)ROT_LIMIT;
+            despos.values[i]  = (rot > 0) ? (float)lim : -(float)lim;
+            if (i != 5) coupledWallOn = true;
         }
     }
 
     // Continuous attitude trace (every 20th tick = 50 Hz): the flight recorder
-    // for SENSOR_OUT_OF_RANGE. Read the last lines before a FAULT to see which
-    // axis and at what angle the sensing envelope actually dies.
+    // for faults AND stator contact. |p| is the 3D radius, allow the current
+    // coupled tilt limit; a trailing '*' means a tilt wall is engaged. If a
+    // grind/clank still happens, the last lines give (|p|, tilt, allow) at
+    // contact -- retune TILT_FREE_R / TILT_MIN from that data.
     static int rotTrace = 0;
     if ((++rotTrace % 20) == 0) {
-        printf("[rot] r=(%+6.2f %+6.2f %+6.2f)deg  p=(%+6.1f %+6.1f %+6.1f)mm  limit=%.1f\n",
+        printf("[rot] r=(%+6.2f %+6.2f %+6.2f)deg  p=(%+6.1f %+6.1f %+6.1f)mm  |p|=%4.1fmm  allow=%.1fdeg%s\n",
                pos_ptr->values[3]*RAD2DEG, pos_ptr->values[4]*RAD2DEG, pos_ptr->values[5]*RAD2DEG,
-               raw_x*1000.0, raw_y*1000.0, raw_z*1000.0, ROT_LIMIT*RAD2DEG);
+               raw_x*1000.0, raw_y*1000.0, raw_z*1000.0,
+               r3*1000.0, tiltAllow*RAD2DEG, coupledWallOn ? " *" : "");
         fflush(stdout);
     }
 
