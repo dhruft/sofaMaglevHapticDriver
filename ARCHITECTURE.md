@@ -442,6 +442,7 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Workspace kill switch | 3D radius > 12.0 mm for 10 ms → land + log dump + `exit(1)` | Last resort before the ~12.2 mm stator: better to end the session than grind the device. Fires exactly where the wall reaches the 8 N cap; park depth (~11.56 mm) far below the trigger |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |
 | Triple buffer | `mCP[3]` | Lock-free-ish LCP handoff between threads |
+| 1 kHz flight recorder | `haptic_log.csv`: full pose, forces, radii, tilt allow, wall flag, **button marker** — last 100 s ring | The 50 Hz `[rot]` trace is blind above 25 Hz / under 20 ms. Noise-hunt protocol: **click a flotor button the instant you hear a bad sound**, exit, read the csv around the Btn≠0 rows |
 
 ---
 
@@ -457,11 +458,10 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
    rotation caveats: the sweep proxy clamps only the *center* translation
    (fast spins of a long tool can tunnel the tip), and
    `createQuaterFromEuler` order error is a few % at ±5°×angleScale.
-2. **Log buffer is a real-time hazard.** `g_logBuffer.push_back` in the 1 kHz
-   callback reallocates the whole vector once it outgrows the reserved 100k
-   entries (~100 s of runtime) — a malloc inside a 1 ms tick. The 10 ms grace
-   sleep in `StopHaptics` is also only a probabilistic guard against a
-   concurrent final tick.
+2. **Log buffer**: now a fixed-capacity ring (100 s, overwrite-oldest) — no
+   reallocation inside the tick, and a long session keeps the newest 100 s.
+   Remaining hazard: the 10 ms grace sleep in `StopHaptics` is only a
+   probabilistic guard against a concurrent final tick.
 3. **Hardcoded 1 kHz** in the velocity finite-difference (`× 1000.0`).
 4. **New contacts arrive one SOFA step late** (~10 ms) — inherent to the
    frozen-Jacobian approach; fast pokes feel slightly soft on first touch.

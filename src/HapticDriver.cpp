@@ -89,15 +89,33 @@ ml_device_handle_t device_hdl;
 ml_forces_t gravity = { 0, 0, 0, 0, 0, 0 };
 bool g_running = false;
 
+// Full-rate flight recorder. The 50 Hz [rot] printf trace is blind above
+// 25 Hz and to any transient shorter than 20ms -- every grinding hunt so far
+// has been squinting through that keyhole. This logs the COMPLETE per-tick
+// state at 1 kHz so a noise event can be reconstructed sample by sample.
+// PROTOCOL: the moment you hear a bad sound, CLICK A FLOTOR BUTTON -- the
+// btn column lands a timestamped marker right in the middle of the event.
 struct HapticLogEntry {
-    double timestamp; // Relative time in seconds
-    double rawForceNorm;
+    double timestamp;                 // Relative time in seconds
+    double px, py, pz;                // flotor position (m)
+    double rx, ry, rz;                // flotor rotation (rad)
+    double fx, fy, fz;                // clamped rendered force (N)
+    double r3, rh;                    // 3D / horizontal radius (m)
+    double tiltAllow;                 // coupled-envelope tilt limit (rad)
+    unsigned char wall;               // tilt wall engaged this tick
+    unsigned char btn;                // button state: the "I heard it" marker
+    double rawForceNorm;              // legacy force norms (squared)
     double dampedForceNorm;
     double clampedForceNorm;
 };
 
-// Define the global buffer and a start timer
+// Ring buffer holding the LAST LOG_CAPACITY ticks (100 s). Fixed capacity,
+// overwrite-oldest: unlike push_back-forever this never reallocates inside
+// the 1 ms tick (the old RT hazard) and a long session keeps the most recent
+// 100 s -- which is the part that contains the noise you just heard.
+const size_t LOG_CAPACITY = 100000;
 std::vector<HapticLogEntry> g_logBuffer;
+size_t g_logWrite = 0;                // next slot to write once the ring is full
 std::chrono::time_point<std::chrono::high_resolution_clock> g_startTime;
 
 // --- HELPER: Clamp Forces ---
@@ -112,9 +130,21 @@ static void DumpHapticLog() {
     // Using a hardcoded path for SSH reliability
     std::ofstream outFile("haptic_log.csv");
     if (outFile.is_open()) {
-        outFile << "Time,ForceNorm,dampedForceNorm,clampedForceNorm\n";
-        for (const auto& e : g_logBuffer) {
-            outFile << e.timestamp << "," << e.rawForceNorm << ","  << e.dampedForceNorm << "," << e.clampedForceNorm << "\n";
+        outFile << "Time,Xmm,Ymm,Zmm,RXdeg,RYdeg,RZdeg,Fx,Fy,Fz,R3mm,RHmm,AllowDeg,Wall,Btn,ForceNorm,dampedForceNorm,clampedForceNorm\n";
+        // Chronological order: if the ring wrapped, the oldest entry is at
+        // g_logWrite; otherwise the buffer is already in order from 0.
+        const size_t n = g_logBuffer.size();
+        const size_t start = (n == LOG_CAPACITY) ? g_logWrite : 0;
+        for (size_t k = 0; k < n; k++) {
+            const auto& e = g_logBuffer[(start + k) % n];
+            outFile << e.timestamp << ","
+                    << e.px*1000.0 << "," << e.py*1000.0 << "," << e.pz*1000.0 << ","
+                    << e.rx*RAD2DEG << "," << e.ry*RAD2DEG << "," << e.rz*RAD2DEG << ","
+                    << e.fx << "," << e.fy << "," << e.fz << ","
+                    << e.r3*1000.0 << "," << e.rh*1000.0 << ","
+                    << e.tiltAllow*RAD2DEG << ","
+                    << (int)e.wall << "," << (int)e.btn << ","
+                    << e.rawForceNorm << ","  << e.dampedForceNorm << "," << e.clampedForceNorm << "\n";
         }
         outFile.close();
         printf("Log saved: %zu entries.\n", g_logBuffer.size());
@@ -358,14 +388,26 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     auto currentTime = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> elapsed = currentTime - g_startTime;
 
-    // 2. Log the data at 1000xHz
+    // 2. Flight recorder: full per-tick state into the ring (see struct docs)
     HapticLogEntry entry;
     entry.timestamp = elapsed.count();
+    entry.px = raw_x; entry.py = raw_y; entry.pz = raw_z;
+    entry.rx = pos_ptr->values[3]; entry.ry = pos_ptr->values[4]; entry.rz = pos_ptr->values[5];
+    entry.fx = fx; entry.fy = fy; entry.fz = fz;
+    entry.r3 = r3; entry.rh = rh;
+    entry.tiltAllow = tiltAllow;
+    entry.wall = coupledWallOn ? 1 : 0;
+    entry.btn = (unsigned char)((g_btn1.load() ? 1 : 0) | (g_btn2.load() ? 2 : 0));
     entry.rawForceNorm = rawForceNorm;
     entry.dampedForceNorm = dampedForceNorm;
     entry.clampedForceNorm = clampedForceNorm;
 
-    g_logBuffer.push_back(entry);
+    if (g_logBuffer.size() < LOG_CAPACITY) {
+        g_logBuffer.push_back(entry);
+    } else {
+        g_logBuffer[g_logWrite] = entry;
+        g_logWrite = (g_logWrite + 1) % LOG_CAPACITY;
+    }
 
     ml_SetGainVecAxes(dev, ML_GAINSET_TYPE_NORMAL, gains);
     ml_SetDesiredPosition(dev, despos);
@@ -379,7 +421,8 @@ int StartHaptics() {
     if (g_running) return 1;
 
     g_logBuffer.clear();
-    g_logBuffer.reserve(100000); // Reserve 100 seconds of data at 1000Hz
+    g_logBuffer.reserve(LOG_CAPACITY); // 100 s ring; overwrites oldest when full
+    g_logWrite = 0;
     g_startTime = std::chrono::high_resolution_clock::now();
 
     // NOTE: g_running is only set after a successful takeoff, so a failed
