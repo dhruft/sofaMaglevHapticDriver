@@ -392,10 +392,16 @@ for deformables/grazing (where the proxy doesn't pin). Data: `lookAhead`,
 
 **Start** (`SOFAHapticDevice::init` → `StartHaptics`):
 connect → register button callback → `ml_Takeoff` (levitate to center) →
-boundary radius 12 mm → gravity calibration (`FindGravity`, z−1, `DefyGravity`;
-result printed) → rotational travel guard (±6° all rot axes, CONSTRAINED
-gainset; returns checked, limits printed) → fault callback (fail-fast:
-decoded fault → log dump → `exit(1)`) →
+**BOUNDARY gainset (p=12500, d=58 translational)** + boundary radius 12 mm
+(controller default boundary gains are too weak — the flotor pushed through
+the virtual wall onto the physical stator; the stiff wall parks it ~0.1 mm
+inside, off the metal) → gravity calibration (`FindGravity`, **sanity-checked
+against the known-good envelope** — |x|≤0.5 N, |y|≤1.3 N, z∈[4.4, 5.4] N, up
+to 3 attempts, launch ABORTS on persistent failure: one bad run returned a
+phantom 1.2 N lateral ff that dragged the parked flotor around the bowl —
+then z−1, `DefyGravity`) → rotational travel guard (±4° tilt / ±6° yaw,
+CONSTRAINED gainset; returns checked, limits printed) → fault callback
+(fail-fast: decoded fault → log dump → `exit(1)`) →
 register 1 kHz tick → speed limits (10 m/s trans, 50 rad/s rot).
 
 **Stop** (`cleanup`/destructor → `StopHaptics`):
@@ -421,7 +427,8 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Rotational travel guard | ±4° tilt, ±6° yaw (permanent) | Two layers: `ml_ConstrainAxis` walls (p=200) + per-tick software wall (p=300, blended in over 0.5° — hard gain switches chatter) + 50 Hz `[rot]` trace |
 | Coupled pose envelope | tilt limit 4°→0° over **horizontal** radius 6→11.5 mm | Translation + tilt share the stator air gap — flotor held level at/past 11.5 mm sideways. Horizontal on purpose: the released flotor parks ~12 mm straight down, and the rest pose must stay force-free (§6) |
 | Fault policy | log dump + `exit(1)` | A faulted controller ignores all forces — never run a zombie session |
-| Boundary radius | 12 mm | Workspace constraint on the flotor |
+| Boundary radius | 12 mm, BOUNDARY gainset p=12500/d=58 | Workspace wall that actually holds: default gains let the flotor through onto the physical stator (~12.2 mm) — grinding at launch/park/edge presses. Additive outside; always-on servo damps inside — no limit cycle |
+| Gravity calibration check | \|x\|≤0.5, \|y\|≤1.3, z∈[4.4,5.4] N; 3 attempts, else abort | A skewed `FindGravity` (flotor disturbed mid-wiggle) once returned a phantom 1.2 N lateral push that dragged the parked flotor around the bowl |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |
 | Triple buffer | `mCP[3]` | Lock-free-ish LCP handoff between threads |
 

@@ -229,9 +229,15 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
    `values[3]` = forward/back (toward/away) tilt (X_ROT), `values[4]` =
    side-to-side tilt (Y_ROT), `values[5]` = clockwise/counterclockwise twist
    about vertical (Z_ROT).
-7. **Boundary/constrained gainsets matter.** Their forces are what catch a
-   falling or over-rotated flotor; controller defaults are underdamped —
-   configure them explicitly (bunny uses p=12500-15000, d=58-60 walls).
+7. **Boundary/constrained gainsets matter — defaults confirmed too weak.**
+   Their forces are what catch a falling or over-rotated flotor, and the
+   controller defaults let the flotor push 0.2–0.3 mm *through* the 12 mm
+   virtual boundary onto the physical stator (~12.2 mm; measured r3=12.2–12.3
+   while "parked") — grinding at launch, at rest, and on every press to the
+   workspace edge. Configure `ML_GAINSET_TYPE_BOUNDARY` explicitly (driver:
+   p=12500, d=58 translational — the 1 N bias then penetrates only 0.08 mm,
+   parking the flotor off the metal). Safe with an always-on NORMAL servo
+   inside the wall; boundary forces are additive.
 8. **The released flotor parks at the bottom of the workspace.** With the
    tracking-servo rendering scheme nothing anchors position in free space, so
    the 1 N mass bias sinks the flotor ~12 mm straight down onto the stator
@@ -244,3 +250,12 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
    NORMAL gains at a threshold (p=10 ↔ p=300 at a wall boundary) buzzes at
    1 kHz. Blend gains continuously over a small band (the driver ramps over
    0.5° of excess) so the torque law has no step.
+10. **`ml_FindGravity` results must be sanity-checked.** The calibration is a
+    physical wiggle; if the flotor is touched or obstructed during it, the
+    returned ff is silently skewed. This device's known-good envelope:
+    x≈0.13 N, y≈0.90 N (real device-specific offset), z≈4.95 N. One bad run
+    returned x=1.198 N (10×) — a phantom sideways force that dragged the
+    parked flotor around the stator bowl for the whole session. The driver
+    validates against the envelope, retries up to 3×, and aborts launch
+    rather than run on a bad calibration. Keep hands off the handle during
+    startup.

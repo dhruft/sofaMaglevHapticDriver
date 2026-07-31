@@ -363,21 +363,65 @@ int StartHaptics() {
         return 0;
     }
 
-    // 3. Radius Constraint
+    // 3. Radius Constraint -- with an explicit stiff, damped BOUNDARY gainset.
+    // The controller's default boundary gains are too weak/underdamped
+    // (MLHI_API.md field note 7, now hardware-confirmed): the flotor pushed
+    // 0.2-0.3mm THROUGH the 12mm virtual wall onto the physical stator
+    // (r3=12.2-12.3 in rot_logs) -- grinding at launch/park and whenever the
+    // tool is pressed to the workspace edge. BOUNDARY forces are additive
+    // outside the sphere, and the NORMAL servo (p=4000/d=30) stays on inside,
+    // so there is no undamped side of this wall and no limit cycle (unlike
+    // the reverted CONSTRAINED-wall experiment, see the post-mortem in
+    // ARCHITECTURE.md par.6). p=12500: the 1 N mass bias penetrates only
+    // 0.08mm, so the parked flotor rests at ~12.1mm -- OFF the ~12.2mm metal.
+    ml_gain_vec_t boundary_gains = {0};
+    for (int i = 0; i < 3; i++) {
+        boundary_gains.values[i].p = 12500;
+        boundary_gains.values[i].d = 58;
+    }
+    ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_BOUNDARY, boundary_gains);
     ml_SetBoundaryRadius(device_hdl, DEVICE_RADIUS);
 
-    // 4. Gravity Calibration
+    // 4. Gravity Calibration -- sanity-checked against known-good envelopes.
+    // Observed good calibrations on this device: (0.132 0.904 4.961) and
+    // (0.121 0.894 4.943). One bad run returned x=1.198 (10x normal, z low):
+    // a phantom 1.2 N sideways push that dragged the parked flotor around the
+    // stator bowl (continuous grinding). FindGravity is a physical wiggle --
+    // if the flotor is touched or obstructed during it, the result is skewed.
+    // Reject out-of-envelope calibrations and retry; never launch with one.
     // In bunny.cpp, they subtract 1 from Z to add mass sensation. The always-on
     // p=4000/d=30 servo (tracking despos) carries this 1 N bias -- it is safe
     // ONLY because those gains are never zeroed.
-    if (ml_FindGravity(device_hdl, &gravity) != ML_STATUS_OK) {
-        printf("[HapticDriver] ml_FindGravity FAILED - gravity ff will be wrong\n");
-    } else {
-        printf("[HapticDriver] gravity ff: (%.3f %.3f %.3f | %.3f %.3f %.3f)\n",
+    const double GRAV_X_MAX = 0.5;                    // N (normal ~0.13)
+    const double GRAV_Y_MAX = 1.3;                    // N (normal ~0.90, device-specific offset)
+    const double GRAV_Z_MIN = 4.4, GRAV_Z_MAX = 5.4;  // N (normal ~4.95)
+    bool gravity_ok = false;
+    for (int attempt = 1; attempt <= 3 && !gravity_ok; attempt++) {
+        if (ml_FindGravity(device_hdl, &gravity) != ML_STATUS_OK) {
+            printf("[HapticDriver] ml_FindGravity FAILED (attempt %d)\n", attempt);
+            continue;
+        }
+        printf("[HapticDriver] gravity ff (attempt %d): (%.3f %.3f %.3f | %.3f %.3f %.3f)\n",
+               attempt,
                gravity.values[0], gravity.values[1], gravity.values[2],
                gravity.values[3], gravity.values[4], gravity.values[5]);
+        if (fabs(gravity.values[0]) <= GRAV_X_MAX &&
+            fabs(gravity.values[1]) <= GRAV_Y_MAX &&
+            gravity.values[2] >= GRAV_Z_MIN && gravity.values[2] <= GRAV_Z_MAX) {
+            gravity_ok = true;
+        } else {
+            printf("[HapticDriver] gravity calibration OUT OF ENVELOPE (expect |x|<=%.1f |y|<=%.1f z in [%.1f,%.1f]) - flotor disturbed? retrying...\n",
+                   GRAV_X_MAX, GRAV_Y_MAX, GRAV_Z_MIN, GRAV_Z_MAX);
+        }
+        fflush(stdout);
     }
-    fflush(stdout);
+    if (!gravity_ok) {
+        printf("[HapticDriver] gravity calibration failed 3 attempts - ABORTING launch. A bad calibration drags the flotor on the stator; keep hands off the handle during startup and reload the scene.\n");
+        fflush(stdout);
+        ml_Land(device_hdl);
+        ml_Disconnect(device_hdl);
+        return 0;
+    }
     gravity.values[2] -= 1.0;
     ml_SetGravity(device_hdl, gravity);
     ml_DefyGravity(device_hdl);
