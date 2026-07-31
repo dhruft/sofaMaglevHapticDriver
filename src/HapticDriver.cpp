@@ -522,44 +522,24 @@ int StartHaptics() {
     ml_SetGravity(device_hdl, gravity);
     ml_DefyGravity(device_hdl);
 
-    // 4b. Rotational travel guard. Hard-rotating the flotor past its
-    // sensing/actuation envelope collapses levitation (SENSOR_OUT_OF_RANGE
-    // fault -> all forces cut -> crash). Constrain the rotational axes like
-    // bunny does (bunny.cpp:1557-1560), at the per-axis limits below.
-    // NOTE: this is NOT the reverted translational-wall experiment -- inside
-    // these limits the rotational axes always run the level-hold servo, so
-    // there is no undamped side of the wall and no limit cycle; the wall
-    // only adds a firm stop at the ends. Translational axes stay unconstrained.
-    // Stiff, damped CONSTRAINED wall (debug config: raised from bunny's p=50 so
-    // the wall is much harder to push through; total torque saturates at the
-    // coil current limits regardless of p).
-    ml_gain_vec_t constrained_gains = {0};
-    constrained_gains.values[3].p = 200; constrained_gains.values[3].d = 0.5;
-    constrained_gains.values[4].p = 200; constrained_gains.values[4].d = 0.5;
-    constrained_gains.values[5].p = 200; constrained_gains.values[5].d = 0.5;
-    ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_CONSTRAINED, constrained_gains);
-
-    // Permanent per-axis outer walls: +-4 deg on the tilt axes (3,4), +-6 deg
-    // on yaw (5). These are the STATIC outer bound; the tick's coupled
-    // envelope tightens the tilt limit further with horizontal radius (down
-    // to 0 at 11.5mm) -- the controller cannot express that coupling, so the
-    // software wall (ROT_WALL_P) is the second, dynamic enforcement layer.
-    for (int i = 3; i < 6; i++) {
-        const double lim = (i == 5) ? ROT_LIMIT_YAW : ROT_LIMIT_TILT;
-        const int cres = ml_ConstrainAxis(device_hdl, (ml_axis_index_t)i,
-                                          -(float)lim, (float)lim);
-        if (cres != ML_STATUS_OK)
-            printf("[HapticDriver] ml_ConstrainAxis(axis %d) FAILED (%d) - no travel guard on that axis!\n", i, cres);
-    }
-
-    // NOTE: do NOT call ml_GetAxisModes here. It is broken in this client
-    // library build: it segfaults inside the library's own RPC serializer
-    // (serialize_int <- dealwith_function_argument_in <- invoke_remote_function,
-    // see seg_fault.txt) -- same vintage as the "Not Yet Implemented" ml_GetFrame.
-    // The checked ml_ConstrainAxis returns above are the constraint verification.
-    printf("[HapticDriver] rotational travel guard: +-%.1f deg tilt / +-%.1f deg yaw, tilt->0 at %.1fmm horizontal radius (wall p=%.0f + tick software wall p=%.0f)\n",
-           ROT_LIMIT_TILT * RAD2DEG, ROT_LIMIT_YAW * RAD2DEG, TILT_ZERO_R * 1000.0,
-           constrained_gains.values[3].p, ROT_WALL_P);
+    // 4b. Rotational travel guard -- BISECTION RUN A: the controller-side
+    // constraint machinery (ml_ConstrainAxis + CONSTRAINED gainset) is
+    // DISARMED. The grinding sound never existed before the rotation era
+    // armed it, reproduces on a purely virtual wall, and worsens with press
+    // force -- prime suspects are the controller's gainset switching (our
+    // CONSTRAINED vector had ZERO translational entries, unlike bunny's
+    // bunny.cpp:1544 which fills all six axes) and its hard NORMAL <->
+    // CONSTRAINED gain steps. Rotational safety remains FULLY enforced by
+    // the tick software wall (despos clamp + ramped emergency gains p=300,
+    // proven holding 6.16 deg on hardware) + coupled tilt envelope + fail-
+    // fast fault handler + workspace kill switch. If the wall press is quiet
+    // in this build, the constraint machinery is convicted (then Run C
+    // splits sparse-vector vs inherent-switching); if it still grinds, the
+    // stiff BOUNDARY gainset is next (Run B).
+    // (Historical: do NOT call ml_GetAxisModes to inspect modes -- it
+    // segfaults in this client library's RPC serializer, see seg_fault.txt.)
+    printf("[HapticDriver] BISECTION RUN A: ml_ConstrainAxis/CONSTRAINED gainset DISARMED; rotation limits software-only (+-%.1f deg tilt / +-%.1f deg yaw, tick wall p=%.0f)\n",
+           ROT_LIMIT_TILT * RAD2DEG, ROT_LIMIT_YAW * RAD2DEG, ROT_WALL_P);
     fflush(stdout);
 
     // 5. Start Loop (g_running must be set before the tick is registered)
