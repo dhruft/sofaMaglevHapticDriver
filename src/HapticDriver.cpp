@@ -31,17 +31,30 @@ const double ROT_LIMIT_YAW  = 0.1047198;  // 6 deg: yaw axis 5 (proven safe at 6
 const double RAD2DEG   = 57.29577951;
 const double ROT_WALL_P = 300.0;     // emergency software-wall stiffness (Nm/rad)
 const double ROT_WALL_D = 1.0;       //   and damping (Nms/rad)
+// The wall gains blend in CONTINUOUSLY over this much excess past the limit
+// (hold gains at the limit -> full wall gains at limit + ramp). A hard 10<->300
+// gain switch at the boundary chatters audibly at 1 kHz; the ramp cannot.
+const double ROT_WALL_RAMP = 0.0087266;   // rad (0.5 deg)
 
 // Coupled pose envelope: translation and tilt consume the SAME stator air-gap
-// clearance, so the tilt allowance must shrink as the flotor leaves center --
-// hardware testing showed the flotor grinds the stator when tilted away from
-// center even though position and tilt are each within their per-axis limits.
-// Per-tick in tick_callback the tilt-axis wall limit tapers linearly from
-// ROT_LIMIT_TILT (inside TILT_FREE_R) down to ZERO at TILT_ZERO_R; at and
-// past TILT_ZERO_R the flotor is held level, period. Yaw (axis 5) is exempt:
-// spinning about vertical does not tip the rim into the gap.
-const double TILT_FREE_R = 0.006;    // m: full ROT_LIMIT_TILT inside this radius
-const double TILT_ZERO_R = 0.0115;   // m: zero tilt allowed here and beyond
+// clearance, so the tilt allowance must shrink as the flotor moves sideways
+// toward the rim -- hardware testing showed the flotor grinds the stator when
+// tilted near the workspace edge even though position and tilt are each
+// within their per-axis limits. Per-tick in tick_callback the tilt-axis wall
+// limit tapers linearly from ROT_LIMIT_TILT (inside TILT_FREE_R) down to ZERO
+// at TILT_ZERO_R; at and past that radius the flotor is held level. Yaw
+// (axis 5) is exempt: spinning about vertical does not tip the rim into the
+// gap.
+// The radius is HORIZONTAL (sqrt(x^2+y^2)), deliberately NOT 3D: in free
+// space nothing anchors the flotor's position (the servo only tracks) and the
+// 1 N mass bias sinks it to the BOTTOM of the workspace whenever the handle
+// is released -- ~12mm straight down is the flotor's normal parked pose. A 3D
+// radius put that rest pose past TILT_ZERO_R, so the zero-tilt wall hammered
+// torque into a flotor physically resting on the stator the moment the scene
+// opened (hardware-verified: continuous horrible noise at launch, untouched).
+// Any guard here must leave the rest pose force-free.
+const double TILT_FREE_R = 0.006;    // m horizontal: full ROT_LIMIT_TILT inside
+const double TILT_ZERO_R = 0.0115;   // m horizontal: zero tilt here and beyond
 
 // --- SHARED MEMORY (Thread Safe) ---
 std::atomic<double> g_posX(0), g_posY(0), g_posZ(0);
@@ -258,14 +271,15 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     //       current limits, which is everything the hardware has.
     // The tilt axes (3,4) use the DYNAMIC coupled-envelope limit tiltAllow:
     // ROT_LIMIT_TILT (4 deg) inside TILT_FREE_R, tapering to ZERO at
-    // TILT_ZERO_R (11.5mm) -- at and past that radius the flotor is held
-    // level. Yaw (5) keeps the static ROT_LIMIT_YAW. ml_ConstrainAxis stays
-    // at the static per-axis outer walls -- the controller cannot express the
-    // coupling, so this 1 kHz layer is the only place it can live.
-    const double r3 = sqrt(raw_x*raw_x + raw_y*raw_y + raw_z*raw_z);
+    // TILT_ZERO_R (11.5mm HORIZONTAL radius -- see the constants block for
+    // why vertical displacement must not count: the released flotor parks at
+    // the bottom). Yaw (5) keeps the static ROT_LIMIT_YAW. ml_ConstrainAxis
+    // stays at the static per-axis outer walls -- the controller cannot
+    // express the coupling, so this 1 kHz layer is the only place it can live.
+    const double rh = sqrt(raw_x*raw_x + raw_y*raw_y);
     double tiltAllow = ROT_LIMIT_TILT;
-    if (r3 > TILT_FREE_R) {
-        double s = (r3 - TILT_FREE_R) / (TILT_ZERO_R - TILT_FREE_R);
+    if (rh > TILT_FREE_R) {
+        double s = (rh - TILT_FREE_R) / (TILT_ZERO_R - TILT_FREE_R);
         if (s > 1.0) s = 1.0;
         tiltAllow = ROT_LIMIT_TILT * (1.0 - s);
     }
@@ -276,25 +290,31 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
         if (despos.values[i] < -lim) despos.values[i] = -(float)lim;
 
         const double rot = pos_ptr->values[i];
-        if (rot > lim || rot < -lim) {
-            gains.values[i].p = ROT_WALL_P;
-            gains.values[i].d = ROT_WALL_D;
+        const double excess = (rot > 0 ? rot : -rot) - lim;
+        if (excess > 0) {
+            // Blend hold gains -> wall gains over ROT_WALL_RAMP of excess so
+            // the torque law is continuous (a hard gain switch chatters).
+            double t = excess / ROT_WALL_RAMP;
+            if (t > 1.0) t = 1.0;
+            gains.values[i].p += (ROT_WALL_P - gains.values[i].p) * t;
+            gains.values[i].d += (ROT_WALL_D - gains.values[i].d) * t;
             despos.values[i]  = (rot > 0) ? (float)lim : -(float)lim;
             if (i != 5) coupledWallOn = true;
         }
     }
 
     // Continuous attitude trace (every 20th tick = 50 Hz): the flight recorder
-    // for faults AND stator contact. |p| is the 3D radius, allow the current
-    // coupled tilt limit; a trailing '*' means a tilt wall is engaged. If a
-    // grind/clank still happens, the last lines give (|p|, tilt, allow) at
-    // contact -- retune TILT_FREE_R / TILT_ZERO_R from that data.
+    // for faults AND stator contact. |xy| is the horizontal radius driving the
+    // coupled envelope, allow the current tilt limit; a trailing '*' means a
+    // tilt wall is engaged. If a grind/clank still happens, the last lines
+    // give (|xy|, tilt, allow) at contact -- retune TILT_FREE_R / TILT_ZERO_R
+    // from that data.
     static int rotTrace = 0;
     if ((++rotTrace % 20) == 0) {
-        printf("[rot] r=(%+6.2f %+6.2f %+6.2f)deg  p=(%+6.1f %+6.1f %+6.1f)mm  |p|=%4.1fmm  allow=%.1fdeg%s\n",
+        printf("[rot] r=(%+6.2f %+6.2f %+6.2f)deg  p=(%+6.1f %+6.1f %+6.1f)mm  |xy|=%4.1fmm  allow=%.1fdeg%s\n",
                pos_ptr->values[3]*RAD2DEG, pos_ptr->values[4]*RAD2DEG, pos_ptr->values[5]*RAD2DEG,
                raw_x*1000.0, raw_y*1000.0, raw_z*1000.0,
-               r3*1000.0, tiltAllow*RAD2DEG, coupledWallOn ? " *" : "");
+               rh*1000.0, tiltAllow*RAD2DEG, coupledWallOn ? " *" : "");
         fflush(stdout);
     }
 
@@ -381,9 +401,9 @@ int StartHaptics() {
 
     // Permanent per-axis outer walls: +-4 deg on the tilt axes (3,4), +-6 deg
     // on yaw (5). These are the STATIC outer bound; the tick's coupled
-    // envelope tightens the tilt limit further with radius (down to 0 at
-    // 11.5mm) -- the controller cannot express that coupling, so the software
-    // wall (ROT_WALL_P) is the second, dynamic enforcement layer.
+    // envelope tightens the tilt limit further with horizontal radius (down
+    // to 0 at 11.5mm) -- the controller cannot express that coupling, so the
+    // software wall (ROT_WALL_P) is the second, dynamic enforcement layer.
     for (int i = 3; i < 6; i++) {
         const double lim = (i == 5) ? ROT_LIMIT_YAW : ROT_LIMIT_TILT;
         const int cres = ml_ConstrainAxis(device_hdl, (ml_axis_index_t)i,
@@ -397,7 +417,7 @@ int StartHaptics() {
     // (serialize_int <- dealwith_function_argument_in <- invoke_remote_function,
     // see seg_fault.txt) -- same vintage as the "Not Yet Implemented" ml_GetFrame.
     // The checked ml_ConstrainAxis returns above are the constraint verification.
-    printf("[HapticDriver] rotational travel guard: +-%.1f deg tilt / +-%.1f deg yaw, tilt->0 at %.1fmm radius (wall p=%.0f + tick software wall p=%.0f)\n",
+    printf("[HapticDriver] rotational travel guard: +-%.1f deg tilt / +-%.1f deg yaw, tilt->0 at %.1fmm horizontal radius (wall p=%.0f + tick software wall p=%.0f)\n",
            ROT_LIMIT_TILT * RAD2DEG, ROT_LIMIT_YAW * RAD2DEG, TILT_ZERO_R * 1000.0,
            constrained_gains.values[3].p, ROT_WALL_P);
     fflush(stdout);

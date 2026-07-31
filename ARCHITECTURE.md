@@ -185,25 +185,40 @@ returns are checked and the applied limits printed at startup. (Do **not**
 verify via `ml_GetAxisModes`: it segfaults inside this client library's own
 RPC serializer — see §12.)
 
-**Coupled pose envelope (tilt vs. radius).** Hardware testing showed the real
-near-limit failure is *mechanical*: the flotor shell floats in a narrow stator
-air gap, translation consumes gap clearance, and tilt tips the shell rim into
-what's left — tilting while near the workspace rim grinds the flotor against
-the stator (and sometimes faults) even though position (<12 mm) and tilt (<6°)
-are each inside their per-axis limits. No set of independent per-axis limits
-can prevent this (bunny has the same blind spot — `bunny.cpp:790` "todo:
-constrain the box as well" — and `ml_ConstrainAxis` limits are static
-scalars), so the tick's software wall uses a **dynamic tilt limit**: full
-`ROT_LIMIT_TILT` (4°) inside `TILT_FREE_R` (6 mm), tapering linearly to
-**zero** at `TILT_ZERO_R` (11.5 mm) — at and past that radius the flotor is
-held level, period. Attitude yields, translation stays free — drifting
+**Coupled pose envelope (tilt vs. horizontal radius).** Hardware testing
+showed the real near-limit failure is *mechanical*: the flotor shell floats in
+a narrow stator air gap, translation consumes gap clearance, and tilt tips the
+shell rim into what's left — tilting while near the workspace rim grinds the
+flotor against the stator (and sometimes faults) even though position (<12 mm)
+and tilt (<6°) are each inside their per-axis limits. No set of independent
+per-axis limits can prevent this (bunny has the same blind spot —
+`bunny.cpp:790` "todo: constrain the box as well" — and `ml_ConstrainAxis`
+limits are static scalars), so the tick's software wall uses a **dynamic tilt
+limit**: full `ROT_LIMIT_TILT` (4°) inside `TILT_FREE_R` (6 mm), tapering
+linearly to **zero** at `TILT_ZERO_R` (11.5 mm) — at and past that radius the
+flotor is held level. Attitude yields, translation stays free — drifting
 outward while tilted levels the handle instead of grinding. Yaw is exempt
-(twist doesn't tip the rim into the gap; 6.16° yaw is proven safe). The
-`[rot]` trace prints `|p|` and the live `allow` limit plus a `*` when a tilt
-wall is engaged, so any remaining contact event yields the exact (radius,
-tilt, allowance) triple for retuning. Escalation lever if leveling alone is
-not enough: also push the *position* inward when tilted (a radial despos
-clamp through the k=4000 servo) — not implemented in v1.
+(twist doesn't tip the rim into the gap; 6.16° yaw is proven safe).
+
+Two hardware-taught details of that wall:
+
+- **The radius is horizontal (`√(x²+y²)`), never 3D.** Nothing anchors the
+  flotor's position in free space (the servo only tracks) and the 1 N mass
+  bias sinks it, so *the released flotor parks ~12 mm straight down* — that is
+  its normal rest pose, in physical contact with the stator. A 3D radius put
+  the rest pose past `TILT_ZERO_R`, and the zero-tilt wall hammered torque
+  into the resting flotor the moment the scene opened (continuous horrible
+  noise, handle untouched). **Any guard must leave the rest pose force-free.**
+- **Wall gains blend in continuously** (hold gains at the limit → full
+  p=300/d=1.0 over `ROT_WALL_RAMP` = 0.5° of excess). The original hard
+  10↔300 gain switch at the boundary chatters audibly at 1 kHz; a continuous
+  torque law cannot.
+
+The `[rot]` trace prints `|xy|` and the live `allow` limit plus a `*` when a
+tilt wall is engaged, so any remaining contact event yields the exact
+(radius, tilt, allowance) triple for retuning. Escalation lever if leveling
+alone is not enough: also push the *position* inward when tilted (a radial
+despos clamp through the k=4000 servo) — not implemented in v1.
 
 Every axis carries the calibrated gravity feed-forward
 (`ml_FindGravity`, with `gravity.z − 1.0` to give the tool ~1 N of perceived
@@ -403,8 +418,8 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Force clamp | ±8 N/axis | Hardware safety; caps despos offset at 2 mm |
 | Rendering stiffness | k=4000, d=30 (always on) | The PD spring that realizes the force — and the flotor's stability when released (§6 post-mortem) |
 | Attitude hold | p=10 all axes (debug; production 50/50/10) | Keep the LED spots on the lat cells (tilt ⇒ SENSOR_OUT_OF_RANGE) |
-| Rotational travel guard | ±4° tilt, ±6° yaw (permanent) | Two layers: `ml_ConstrainAxis` walls (p=200) + per-tick software wall (p=300, despos clamp) + 50 Hz `[rot]` trace |
-| Coupled pose envelope | tilt limit 4°→0° over radius 6→11.5 mm | Translation + tilt share the stator air gap — flotor held level at/past 11.5 mm so it cannot grind the stator (§6) |
+| Rotational travel guard | ±4° tilt, ±6° yaw (permanent) | Two layers: `ml_ConstrainAxis` walls (p=200) + per-tick software wall (p=300, blended in over 0.5° — hard gain switches chatter) + 50 Hz `[rot]` trace |
+| Coupled pose envelope | tilt limit 4°→0° over **horizontal** radius 6→11.5 mm | Translation + tilt share the stator air gap — flotor held level at/past 11.5 mm sideways. Horizontal on purpose: the released flotor parks ~12 mm straight down, and the rest pose must stay force-free (§6) |
 | Fault policy | log dump + `exit(1)` | A faulted controller ignores all forces — never run a zombie session |
 | Boundary radius | 12 mm | Workspace constraint on the flotor |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |

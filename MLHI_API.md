@@ -220,8 +220,8 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
    per-axis limits — and `ml_ConstrainAxis` limits are static scalars, so the
    controller **cannot** express the needed coupled constraint. The driver
    enforces it in the 1 kHz tick instead: tilt allowance tapers from 4°
-   (inside 6 mm radius) to **0°** at 11.5 mm — held level at and past that
-   radius; see `ARCHITECTURE.md` §6. Earlier
+   (inside 6 mm **horizontal** radius) to **0°** at 11.5 mm — held level at
+   and past that radius; see `ARCHITECTURE.md` §6. Earlier
    "anisotropic sensing envelope" observations (toward/away tilt faulting
    before 5°) happened a few mm off-center and are at least partly this
    mechanical coupling, not purely optical range.
@@ -232,3 +232,15 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
 7. **Boundary/constrained gainsets matter.** Their forces are what catch a
    falling or over-rotated flotor; controller defaults are underdamped —
    configure them explicitly (bunny uses p=12500-15000, d=58-60 walls).
+8. **The released flotor parks at the bottom of the workspace.** With the
+   tracking-servo rendering scheme nothing anchors position in free space, so
+   the 1 N mass bias sinks the flotor ~12 mm straight down onto the stator
+   whenever the handle is let go — that is its *normal rest pose*, physically
+   in contact. Any software guard must leave that pose force-free: a
+   zero-tilt wall keyed to 3D radius hammered torque into the resting flotor
+   from the moment the scene opened (continuous horrible noise, untouched).
+   Key guards to horizontal radius instead.
+9. **Hard gain switches chatter audibly.** Discontinuously swapping an axis's
+   NORMAL gains at a threshold (p=10 ↔ p=300 at a wall boundary) buzzes at
+   1 kHz. Blend gains continuously over a small band (the driver ramps over
+   0.5° of excess) so the torque law has no step.
