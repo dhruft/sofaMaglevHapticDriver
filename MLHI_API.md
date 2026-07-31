@@ -235,9 +235,10 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
    virtual boundary onto the physical stator (~12.2 mm; measured r3=12.2–12.3
    while "parked") — grinding at launch, at rest, and on every press to the
    workspace edge. Configure `ML_GAINSET_TYPE_BOUNDARY` explicitly (driver:
-   p=12500, d=58 translational — the 1 N bias then penetrates only 0.08 mm,
-   parking the flotor off the metal). Safe with an always-on NORMAL servo
-   inside the wall; boundary forces are additive.
+   p=16000, d=60 translational, radius pulled in to 11.5 mm — the wall force
+   reaches the driver's 8 N cap exactly at the 12.0 mm kill radius, and the
+   1 N bias parks the flotor at ~11.56 mm, off the metal). Safe with an
+   always-on NORMAL servo inside the wall; boundary forces are additive.
 8. **The released flotor parks at the bottom of the workspace.** With the
    tracking-servo rendering scheme nothing anchors position in free space, so
    the 1 N mass bias sinks the flotor ~12 mm straight down onto the stator

@@ -230,12 +230,13 @@ prints the decoded fault, dumps `haptic_log.csv`, and `exit(1)`s — a faulted
 controller ignores all force commands, so continuing would only run a zombie
 session (this is also bunny's policy for fatal device errors). The same policy
 guards the workspace itself: if the flotor's 3D radius exceeds `KILL_RADIUS`
-(12.15 mm) for `KILL_TICKS` (10 ms) — only possible by pressing multiple
-newtons through the boundary spring, with the stator ~0.05 mm away — the
-driver prints the breach pose, dumps the log, lands the flotor, and exits
-rather than let it grind on the metal. The persistence window filters sensor
-blips and the damped landing overshoot; the parked-on-boundary depth
-(~12.05–12.1 mm under the 1 N bias) sits safely below the threshold.
+(12.0 mm) for `KILL_TICKS` (10 ms) — only possible by pressing the full 8 N
+(the wall's force ceiling by construction) through the boundary spring, with
+the stator 0.2 mm away — the driver prints the breach pose, dumps the log,
+lands the flotor, and exits rather than let it grind on the metal. The
+persistence window filters sensor blips and the damped landing overshoot;
+the parked-on-boundary depth (~11.56 mm under the 1 N bias) sits far below
+the threshold.
 
 ### Post-mortem: why the gains must stay always-on (failed gating experiment)
 
@@ -399,10 +400,12 @@ for deformables/grazing (where the proxy doesn't pin). Data: `lookAhead`,
 
 **Start** (`SOFAHapticDevice::init` → `StartHaptics`):
 connect → register button callback → `ml_Takeoff` (levitate to center) →
-**BOUNDARY gainset (p=12500, d=58 translational)** + boundary radius 12 mm
+**BOUNDARY gainset (p=16000, d=60 translational) + boundary radius 11.5 mm**
 (controller default boundary gains are too weak — the flotor pushed through
-the virtual wall onto the physical stator; the stiff wall parks it ~0.1 mm
-inside, off the metal) → gravity calibration (`FindGravity`, **sanity-checked
+the virtual wall onto the physical stator. The stiff wall 0.7 mm inside the
+metal reaches the 8 N force ceiling exactly at the 12.0 mm kill radius, so
+the wall never exceeds MAX_FORCE; the parked flotor rests at ~11.56 mm) →
+gravity calibration (`FindGravity`, **sanity-checked
 against the known-good envelope** — |x|≤0.5 N, |y|≤1.3 N, z∈[4.4, 5.4] N, up
 to 3 attempts, launch ABORTS on persistent failure: one bad run returned a
 phantom 1.2 N lateral ff that dragged the parked flotor around the bowl —
@@ -434,9 +437,9 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Rotational travel guard | ±4° tilt, ±6° yaw (permanent) | Two layers: `ml_ConstrainAxis` walls (p=200) + per-tick software wall (p=300, blended in over 0.5° — hard gain switches chatter) + 50 Hz `[rot]` trace |
 | Coupled pose envelope | tilt limit 4°→0° over **horizontal** radius 6→11.5 mm | Translation + tilt share the stator air gap — flotor held level at/past 11.5 mm sideways. Horizontal on purpose: the released flotor parks ~12 mm straight down, and the rest pose must stay force-free (§6) |
 | Fault policy | log dump + `exit(1)` | A faulted controller ignores all forces — never run a zombie session |
-| Boundary radius | 12 mm, BOUNDARY gainset p=12500/d=58 | Workspace wall that actually holds: default gains let the flotor through onto the physical stator (~12.2 mm) — grinding at launch/park/edge presses. Additive outside; always-on servo damps inside — no limit cycle |
+| Boundary radius | 11.5 mm, BOUNDARY gainset p=16000/d=60 | Workspace wall that actually holds (default gains let the flotor onto the ~12.2 mm stator — grinding at launch/park/edge presses). 0.7 mm inside the metal; wall force hits the 8 N cap exactly at the 12.0 mm kill radius. Additive outside; always-on servo damps inside — no limit cycle |
 | Gravity calibration check | \|x\|≤0.5, \|y\|≤1.3, z∈[4.4,5.4] N; 3 attempts, else abort | A skewed `FindGravity` (flotor disturbed mid-wiggle) once returned a phantom 1.2 N lateral push that dragged the parked flotor around the bowl |
-| Workspace kill switch | 3D radius > 12.15 mm for 10 ms → land + log dump + `exit(1)` | Last resort before the ~12.2 mm stator: better to end the session than grind the device. Park depth (~12.1 mm) stays below the trigger |
+| Workspace kill switch | 3D radius > 12.0 mm for 10 ms → land + log dump + `exit(1)` | Last resort before the ~12.2 mm stator: better to end the session than grind the device. Fires exactly where the wall reaches the 8 N cap; park depth (~11.56 mm) far below the trigger |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |
 | Triple buffer | `mCP[3]` | Lock-free-ish LCP handoff between threads |
 

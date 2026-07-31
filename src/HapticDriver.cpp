@@ -14,7 +14,12 @@ extern "C" {
 
 // --- CONSTANTS ---
 const char* HOST_NAME = "192.168.0.2";
-const double DEVICE_RADIUS = 0.012; // 12mm workspace
+const double DEVICE_RADIUS = 0.012;  // 12mm physical workspace (stator at ~12.2)
+// Virtual boundary pulled 0.5mm inside the physical workspace: the boundary
+// spring (see StartHaptics) reaches the 8 N force ceiling exactly at the
+// 12.0mm kill radius, so no reachable pose ever needs the device to exceed
+// MAX_FORCE. The usable workspace is +-11.5mm (x750 scale: +-8.6 SOFA units).
+const double BOUNDARY_R = 0.0115;
 const double MAX_FORCE = 8.0;       // Safety clamp (Newtons)
 const double STIFFNESS_MAX = 4000.0; // Max stiffness for force rendering
 
@@ -56,16 +61,16 @@ const double ROT_WALL_RAMP = 0.0087266;   // rad (0.5 deg)
 const double TILT_FREE_R = 0.006;    // m horizontal: full ROT_LIMIT_TILT inside
 const double TILT_ZERO_R = 0.0115;   // m horizontal: zero tilt here and beyond
 
-// WORKSPACE KILL SWITCH -- device-preservation last resort. The 12mm boundary
-// spring (p=12500) is the working defense; the physical stator sits ~0.2mm
-// behind it at ~12.2mm. Reaching 12.15mm (3D) means a sustained multi-newton
-// push has compressed the spring almost to the metal and the flotor is about
-// to grind. Rather than let that continue, the driver treats it like a
-// controller fault: land, dump the log, exit(1). KILL_TICKS of persistence
-// filters sensor blips and the damped landing overshoot at launch; the
-// parked-on-boundary depth under the 1 N bias is ~12.05-12.1mm and must NOT
-// trigger (measured in rot_logs), which sets the floor for KILL_RADIUS.
-const double KILL_RADIUS = 0.01215;  // m, 3D -- past this the stator is imminent
+// WORKSPACE KILL SWITCH -- device-preservation last resort. The BOUNDARY_R
+// (11.5mm) spring at p=16000 is the working defense; the physical stator sits
+// at ~12.2mm. Reaching KILL_RADIUS (12.0mm, 3D) means the full 8 N (MAX_FORCE,
+// the wall's ceiling by construction) has been pressed through the spring and
+// the metal is 0.2mm away. Rather than let that continue, the driver treats
+// it like a controller fault: land, dump the log, exit(1). KILL_TICKS of
+// persistence filters sensor blips and the damped landing overshoot at
+// launch; the parked-on-boundary depth under the 1 N bias is ~11.56mm, far
+// below the trigger.
+const double KILL_RADIUS = 0.0120;   // m, 3D -- past this the stator is imminent
 const int    KILL_TICKS  = 10;       // consecutive ms of breach before killing
 
 // --- SHARED MEMORY (Thread Safe) ---
@@ -404,15 +409,23 @@ int StartHaptics() {
     // outside the sphere, and the NORMAL servo (p=4000/d=30) stays on inside,
     // so there is no undamped side of this wall and no limit cycle (unlike
     // the reverted CONSTRAINED-wall experiment, see the post-mortem in
-    // ARCHITECTURE.md par.6). p=12500: the 1 N mass bias penetrates only
-    // 0.08mm, so the parked flotor rests at ~12.1mm -- OFF the ~12.2mm metal.
+    // ARCHITECTURE.md par.6).
+    // The wall sits at BOUNDARY_R = 11.5mm, 0.7mm inside the metal.
+    // p=16000 is chosen so the wall force hits the driver's 8 N ceiling
+    // (MAX_FORCE) exactly at the 12.0mm kill radius: 0.5mm x 16 N/mm = 8 N.
+    // The boundary therefore never exerts more than MAX_FORCE -- anyone
+    // pushing harder than 8 N reaches 12.0mm and the kill switch ends the
+    // session before the wall would need to exceed the force cap (and before
+    // the ~12.2mm stator). The 1 N mass bias parks the flotor at ~11.56mm.
+    // d=60 keeps the landing/park well damped (zeta ~0.4 with the servo's
+    // d=30).
     ml_gain_vec_t boundary_gains = {0};
     for (int i = 0; i < 3; i++) {
-        boundary_gains.values[i].p = 12500;
-        boundary_gains.values[i].d = 58;
+        boundary_gains.values[i].p = 16000;
+        boundary_gains.values[i].d = 60;
     }
     ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_BOUNDARY, boundary_gains);
-    ml_SetBoundaryRadius(device_hdl, DEVICE_RADIUS);
+    ml_SetBoundaryRadius(device_hdl, BOUNDARY_R);
 
     // 4. Gravity Calibration -- sanity-checked against known-good envelopes.
     // Observed good calibrations on this device: (0.132 0.904 4.961) and
