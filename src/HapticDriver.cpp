@@ -286,8 +286,25 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     ml_position_t despos = {0};
     ml_gain_vec_t gains = {0};
 
-    // Gravity Feed-forward
-    for (int i=0; i<6; i++) gains.values[i].ff = gravity.values[i];
+    // BISECTION RUN D: rotational axes FORCE-FREE, exact v1 config. Flight-
+    // recorder evidence (Run B csv): the grinding moments are hard presses
+    // where hand torque tilts the handle to ~4-5 deg (soft p=10 hold allows
+    // it) and the rotational servo/wall fight the hand -- rotational
+    // vibration 10-13x baseline while the translational force stream stays
+    // smooth even at 11 N. This run zeroes the ENTIRE rotational chain (hold
+    // gains, rotational ff, software wall gains) so rotations command no
+    // torque at all, like v1 (e6dc330), which never ground.
+    // SAFETY: rotations are unresisted -- keep them gentle; over-rotation
+    // exits sensing -> SENSOR_OUT_OF_RANGE -> fail-fast exit (as designed).
+    // Verdict: quiet under the same hard press => rotational chain convicted
+    // => Run E restores bunny's stiff touch-mode holds (50/50/10, which keep
+    // tilt ~1 deg under load so walls never engage) as the fix.
+    const bool ROT_FORCE_FREE = true;  // RUN D flag
+
+    // Gravity Feed-forward (RUN D: translational only)
+    for (int i=0; i<3; i++) gains.values[i].ff = gravity.values[i];
+    if (!ROT_FORCE_FREE)
+        for (int i=3; i<6; i++) gains.values[i].ff = gravity.values[i];
 
     // Axis Gains (always-on servo: the P-term tracking lag + d=30 also carry the
     // 1 N mass bias and keep the flotor stable when released -- do NOT gate these
@@ -309,9 +326,12 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     // before ~5 deg, so expect SENSOR_OUT_OF_RANGE *before* that axis's wall
     // engages. Probe SLOWLY; fail-fast + the 50 Hz [rot] trace record the
     // exact die angle. Restore 50/50/10 once the envelopes are mapped.
-    gains.values[3].p = 10.0; gains.values[3].d = 0.40;
-    gains.values[4].p = 10.0; gains.values[4].d = 0.40;
-    gains.values[5].p = 10.0; gains.values[5].d = 0.40;
+    if (!ROT_FORCE_FREE) {
+        gains.values[3].p = 10.0; gains.values[3].d = 0.40;
+        gains.values[4].p = 10.0; gains.values[4].d = 0.40;
+        gains.values[5].p = 10.0; gains.values[5].d = 0.40;
+    }
+    // RUN D: rotational gains stay zero ({0}-initialized) -- no hold torque.
 
     // HARD ROTATIONAL LIMIT -- software layer, runs EVERY tick, independent of
     // whether the controller-side ml_ConstrainAxis walls took effect:
@@ -364,13 +384,17 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
         const double rot = pos_ptr->values[i];
         const double excess = (rot > 0 ? rot : -rot) - lim;
         if (excess > 0) {
-            // Blend hold gains -> wall gains over ROT_WALL_RAMP of excess so
-            // the torque law is continuous (a hard gain switch chatters).
-            double t = excess / ROT_WALL_RAMP;
-            if (t > 1.0) t = 1.0;
-            gains.values[i].p += (ROT_WALL_P - gains.values[i].p) * t;
-            gains.values[i].d += (ROT_WALL_D - gains.values[i].d) * t;
-            despos.values[i]  = (rot > 0) ? (float)lim : -(float)lim;
+            // RUN D: wall gains NOT applied (rotations force-free); the flag
+            // still records would-have-engaged ticks for the flight recorder.
+            if (!ROT_FORCE_FREE) {
+                // Blend hold gains -> wall gains over ROT_WALL_RAMP of excess
+                // so the torque law is continuous (hard gain switches chatter).
+                double t = excess / ROT_WALL_RAMP;
+                if (t > 1.0) t = 1.0;
+                gains.values[i].p += (ROT_WALL_P - gains.values[i].p) * t;
+                gains.values[i].d += (ROT_WALL_D - gains.values[i].d) * t;
+                despos.values[i]  = (rot > 0) ? (float)lim : -(float)lim;
+            }
             if (i != 5) coupledWallOn = true;
         }
     }
@@ -540,8 +564,7 @@ int StartHaptics() {
     // stiff BOUNDARY gainset is next (Run B).
     // (Historical: do NOT call ml_GetAxisModes to inspect modes -- it
     // segfaults in this client library's RPC serializer, see seg_fault.txt.)
-    printf("[HapticDriver] BISECTION RUN A: ml_ConstrainAxis/CONSTRAINED gainset DISARMED; rotation limits software-only (+-%.1f deg tilt / +-%.1f deg yaw, tick wall p=%.0f)\n",
-           ROT_LIMIT_TILT * RAD2DEG, ROT_LIMIT_YAW * RAD2DEG, ROT_WALL_P);
+    printf("[HapticDriver] BISECTION RUN D: ROTATIONS FORCE-FREE (v1 config: no hold, no rot ff, no walls -- keep rotations gentle); constraints still disarmed, boundary still controller-default\n");
     fflush(stdout);
 
     // 5. Start Loop (g_running must be set before the tick is registered)
