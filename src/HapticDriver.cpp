@@ -15,11 +15,16 @@ extern "C" {
 // --- CONSTANTS ---
 const char* HOST_NAME = "192.168.0.2";
 const double DEVICE_RADIUS = 0.012;  // 12mm physical workspace (stator at ~12.2)
-// Virtual boundary pulled 0.5mm inside the physical workspace: the boundary
-// spring (see StartHaptics) reaches the 8 N force ceiling exactly at the
-// 12.0mm kill radius, so no reachable pose ever needs the device to exceed
-// MAX_FORCE. The usable workspace is +-11.5mm (x750 scale: +-8.6 SOFA units).
-const double BOUNDARY_R = 0.0115;
+// TEST CONFIG: boundary shrunk to 6mm to isolate noise sources. Flight-
+// recorder data shows the device's real free space is NOT a 12mm sphere --
+// grinding/vibration occurs in combined lateral+down "corner" poses at
+// r3 = 10.5-11.6mm (episodes at (+8,-7.4) and (-9.5,-7.6)mm) while straight
+// down is clean to 11.9mm. Inside 6mm the machine has mechanical clearance
+// in EVERY direction, so with this wall: any noise heard inside the sphere
+// or pressed against it is OUR control noise, not the workspace limit.
+// PRODUCTION VALUE: 0.0115 (11.5mm; 8 N ceiling at the 12.0mm kill radius --
+// restore once the mechanical envelope is mapped and fitted).
+const double BOUNDARY_R = 0.006;
 const double MAX_FORCE = 8.0;       // Safety clamp (Newtons)
 const double STIFFNESS_MAX = 4000.0; // Max stiffness for force rendering
 
@@ -469,6 +474,9 @@ int StartHaptics() {
     }
     ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_BOUNDARY, boundary_gains);
     ml_SetBoundaryRadius(device_hdl, BOUNDARY_R);
+    printf("[HapticDriver] boundary: %.1fmm sphere, gains p=%.0f d=%.0f\n",
+           BOUNDARY_R * 1000.0, boundary_gains.values[0].p, boundary_gains.values[0].d);
+    fflush(stdout);
 
     // 4. Gravity Calibration -- sanity-checked against known-good envelopes.
     // Observed good calibrations on this device: (0.132 0.904 4.961) and
