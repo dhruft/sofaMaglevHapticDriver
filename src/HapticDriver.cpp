@@ -467,15 +467,17 @@ int StartHaptics() {
     // the ~12.2mm stator). The 1 N mass bias parks the flotor at ~11.56mm.
     // d=60 keeps the landing/park well damped (zeta ~0.4 with the servo's
     // d=30).
-    ml_gain_vec_t boundary_gains = {0};
-    for (int i = 0; i < 3; i++) {
-        boundary_gains.values[i].p = 16000;
-        boundary_gains.values[i].d = 60;
-    }
-    ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_BOUNDARY, boundary_gains);
+    // BISECTION RUN B: the stiff BOUNDARY gainset write is SKIPPED -- the
+    // controller runs its default (weak/underdamped) boundary gains, exactly
+    // like v1. Only change vs Run A (still grinding there), so if the wall
+    // press goes quiet/mushy-without-grinding, the stiff wall's discontinuous
+    // d=60 engagement is convicted (H3) and the fix is a wall with
+    // continuous engagement (d=0 test -> p ladder -> tick-side software
+    // boundary with one-way damping). Diagnostic config, NOT production:
+    // expect a soft squishy wall.
     ml_SetBoundaryRadius(device_hdl, BOUNDARY_R);
-    printf("[HapticDriver] boundary: %.1fmm sphere, gains p=%.0f d=%.0f\n",
-           BOUNDARY_R * 1000.0, boundary_gains.values[0].p, boundary_gains.values[0].d);
+    printf("[HapticDriver] BISECTION RUN B: %.1fmm sphere with CONTROLLER-DEFAULT boundary gains (stiff p=16000/d=60 write skipped)\n",
+           BOUNDARY_R * 1000.0);
     fflush(stdout);
 
     // 4. Gravity Calibration -- sanity-checked against known-good envelopes.
