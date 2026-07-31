@@ -228,7 +228,14 @@ post-mortem below).
 **Fault policy: fail fast.** On any controller fault the driver stops the tick,
 prints the decoded fault, dumps `haptic_log.csv`, and `exit(1)`s — a faulted
 controller ignores all force commands, so continuing would only run a zombie
-session (this is also bunny's policy for fatal device errors).
+session (this is also bunny's policy for fatal device errors). The same policy
+guards the workspace itself: if the flotor's 3D radius exceeds `KILL_RADIUS`
+(12.15 mm) for `KILL_TICKS` (10 ms) — only possible by pressing multiple
+newtons through the boundary spring, with the stator ~0.05 mm away — the
+driver prints the breach pose, dumps the log, lands the flotor, and exits
+rather than let it grind on the metal. The persistence window filters sensor
+blips and the damped landing overshoot; the parked-on-boundary depth
+(~12.05–12.1 mm under the 1 N bias) sits safely below the threshold.
 
 ### Post-mortem: why the gains must stay always-on (failed gating experiment)
 
@@ -429,6 +436,7 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Fault policy | log dump + `exit(1)` | A faulted controller ignores all forces — never run a zombie session |
 | Boundary radius | 12 mm, BOUNDARY gainset p=12500/d=58 | Workspace wall that actually holds: default gains let the flotor through onto the physical stator (~12.2 mm) — grinding at launch/park/edge presses. Additive outside; always-on servo damps inside — no limit cycle |
 | Gravity calibration check | \|x\|≤0.5, \|y\|≤1.3, z∈[4.4,5.4] N; 3 attempts, else abort | A skewed `FindGravity` (flotor disturbed mid-wiggle) once returned a phantom 1.2 N lateral push that dragged the parked flotor around the bowl |
+| Workspace kill switch | 3D radius > 12.15 mm for 10 ms → land + log dump + `exit(1)` | Last resort before the ~12.2 mm stator: better to end the session than grind the device. Park depth (~12.1 mm) stays below the trigger |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |
 | Triple buffer | `mCP[3]` | Lock-free-ish LCP handoff between threads |
 

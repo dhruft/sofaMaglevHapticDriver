@@ -56,6 +56,18 @@ const double ROT_WALL_RAMP = 0.0087266;   // rad (0.5 deg)
 const double TILT_FREE_R = 0.006;    // m horizontal: full ROT_LIMIT_TILT inside
 const double TILT_ZERO_R = 0.0115;   // m horizontal: zero tilt here and beyond
 
+// WORKSPACE KILL SWITCH -- device-preservation last resort. The 12mm boundary
+// spring (p=12500) is the working defense; the physical stator sits ~0.2mm
+// behind it at ~12.2mm. Reaching 12.15mm (3D) means a sustained multi-newton
+// push has compressed the spring almost to the metal and the flotor is about
+// to grind. Rather than let that continue, the driver treats it like a
+// controller fault: land, dump the log, exit(1). KILL_TICKS of persistence
+// filters sensor blips and the damped landing overshoot at launch; the
+// parked-on-boundary depth under the 1 N bias is ~12.05-12.1mm and must NOT
+// trigger (measured in rot_logs), which sets the floor for KILL_RADIUS.
+const double KILL_RADIUS = 0.01215;  // m, 3D -- past this the stator is imminent
+const int    KILL_TICKS  = 10;       // consecutive ms of breach before killing
+
 // --- SHARED MEMORY (Thread Safe) ---
 std::atomic<double> g_posX(0), g_posY(0), g_posZ(0);
 std::atomic<double> g_rotX(0), g_rotY(0), g_rotZ(0);
@@ -283,6 +295,26 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
         if (s > 1.0) s = 1.0;
         tiltAllow = ROT_LIMIT_TILT * (1.0 - s);
     }
+    // Workspace kill switch (see KILL_RADIUS above): sustained breach of the
+    // near-metal radius ends the session rather than grinding the stator.
+    const double r3 = sqrt(rh*rh + raw_z*raw_z);
+    static int breachTicks = 0;
+    if (r3 > KILL_RADIUS) {
+        if (++breachTicks >= KILL_TICKS) {
+            g_running = false;
+            printf("[HapticDriver] WORKSPACE LIMIT BREACH: |p|=%.2fmm > %.2fmm for %d ms at pos=(%+.1f %+.1f %+.1f)mm -- "
+                   "flotor pressed through the boundary spring to the stator. Landing and terminating to protect the device.\n",
+                   r3*1000.0, KILL_RADIUS*1000.0, KILL_TICKS,
+                   raw_x*1000.0, raw_y*1000.0, raw_z*1000.0);
+            DumpHapticLog();
+            fflush(stdout);
+            ml_Land(dev);
+            exit(1);
+        }
+    } else {
+        breachTicks = 0;
+    }
+
     bool coupledWallOn = false;
     for (int i = 3; i < 6; i++) {
         const double lim = (i == 5) ? ROT_LIMIT_YAW : tiltAllow;
