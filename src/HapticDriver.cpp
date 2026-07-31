@@ -301,10 +301,15 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     // tilt ~1 deg under load so walls never engage) as the fix.
     const bool ROT_FORCE_FREE = true;  // RUN D flag
 
-    // Gravity Feed-forward (RUN D: translational only)
-    for (int i=0; i<3; i++) gains.values[i].ff = gravity.values[i];
-    if (!ROT_FORCE_FREE)
-        for (int i=3; i<6; i++) gains.values[i].ff = gravity.values[i];
+    // Gravity Feed-forward -- ALL SIX axes, ALWAYS (v1 did exactly this).
+    // The rotational entries are the calibrated static torques balancing the
+    // flotor's center-of-mass tipping moment: with them removed and zero
+    // rotational stiffness, an unbalanced ~0.1 Nm tips the flotor at takeoff,
+    // sensing is lost, all forces cut, and the flotor crashes to the floor
+    // (hardware-verified in the first Run D attempt). Open-loop constant
+    // torque cannot chatter, so keeping it does not contaminate the Run D
+    // rotational-servo test.
+    for (int i=0; i<6; i++) gains.values[i].ff = gravity.values[i];
 
     // Axis Gains (always-on servo: the P-term tracking lag + d=30 also carry the
     // 1 N mass bias and keep the flotor stable when released -- do NOT gate these
