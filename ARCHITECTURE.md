@@ -475,13 +475,11 @@ for deformables/grazing (where the proxy doesn't pin). Data: `lookAhead`,
 
 **Start** (`SOFAHapticDevice::init` → `StartHaptics`):
 connect → register button + fault callbacks (fail-fast: decoded fault → log
-dump → `exit(1)`) → `ml_Takeoff` (levitate to center) → boundary radius
-(**CURRENT: 6 mm diagnostic sphere with controller-default gains** — the
-grinding-bisection test config; **production, pending restoration as two
-single-variable steps: stiff BOUNDARY gainset p=16000/d=60 then radius
-11.5 mm.** Rationale for the stiff wall: default gains let the flotor push
-0.2–0.3 mm through the virtual wall onto the ~12.2 mm stator; p=16000
-reaches the 8 N force ceiling exactly at the 12.0 mm kill radius) → gravity
+dump → `exit(1)`) → `ml_Takeoff` (levitate to center) → **BOUNDARY gainset
+(p=16000, d=60 translational) + boundary radius 11.5 mm** (default gains let
+the flotor push 0.2–0.3 mm through the virtual wall onto the ~12.2 mm
+stator; p=16000 reaches the 8 N force ceiling exactly at the 12.0 mm kill
+radius, and the parked flotor rests at ~11.56 mm) → gravity
 calibration (`FindGravity`, **sanity-checked against the known-good
 envelope** — |x|≤0.5 N, |y|≤1.3 N, z∈[4.4, 5.4] N, up to 3 attempts, launch
 ABORTS on persistent failure: one bad run returned a phantom 1.2 N lateral
@@ -512,7 +510,7 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Rotational travel guard | ±4° tilt, ±6° yaw, software-only | Per-tick wall: despos clamp + gains blended over 1° up to p=300 + 50 Hz `[rot]` trace. `ml_ConstrainAxis`/CONSTRAINED gainset deliberately disarmed (§6) |
 | Coupled pose envelope | tilt limit 4°→0° over **horizontal** radius 6→11.5 mm | Translation + tilt share the stator air gap — flotor held level at/past 11.5 mm sideways. Horizontal on purpose: the released flotor parks ~12 mm straight down, and the rest pose must stay force-free (§6) |
 | Fault policy | log dump + `exit(1)` | A faulted controller ignores all forces — never run a zombie session |
-| Boundary radius | CURRENT: 6 mm diagnostic, default gains. Production (pending restore): 11.5 mm, BOUNDARY gainset p=16000/d=60 | Stiff wall holds where defaults let the flotor push onto the ~12.2 mm stator (the one confirmed metal contact). 0.7 mm inside the metal; wall force hits the 8 N cap exactly at the 12.0 mm kill radius. Additive outside; always-on servo damps inside — no limit cycle |
+| Boundary radius | 11.5 mm, BOUNDARY gainset p=16000/d=60 (production) | Stiff wall holds where defaults let the flotor push onto the ~12.2 mm stator (the one confirmed metal contact). 0.7 mm inside the metal; wall force hits the 8 N cap exactly at the 12.0 mm kill radius. Additive outside; always-on servo damps inside — no limit cycle |
 | Gravity calibration check | \|x\|≤0.5, \|y\|≤1.3, z∈[4.4,5.4] N; 3 attempts, else abort | A skewed `FindGravity` (flotor disturbed mid-wiggle) once returned a phantom 1.2 N lateral push that dragged the parked flotor around the bowl |
 | Workspace kill switch | 3D radius > 12.0 mm for 10 ms → land + log dump + `exit(1)` | Last resort before the ~12.2 mm stator: better to end the session than grind the device. Fires exactly where the wall reaches the 8 N cap; park depth (~11.56 mm) far below the trigger |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |

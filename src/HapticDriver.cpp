@@ -15,16 +15,14 @@ extern "C" {
 // --- CONSTANTS ---
 const char* HOST_NAME = "192.168.0.2";
 const double DEVICE_RADIUS = 0.012;  // 12mm physical workspace (stator at ~12.2)
-// TEST CONFIG: boundary shrunk to 6mm to isolate noise sources. Flight-
-// recorder data shows the device's real free space is NOT a 12mm sphere --
-// grinding/vibration occurs in combined lateral+down "corner" poses at
-// r3 = 10.5-11.6mm (episodes at (+8,-7.4) and (-9.5,-7.6)mm) while straight
-// down is clean to 11.9mm. Inside 6mm the machine has mechanical clearance
-// in EVERY direction, so with this wall: any noise heard inside the sphere
-// or pressed against it is OUR control noise, not the workspace limit.
-// PRODUCTION VALUE: 0.0115 (11.5mm; 8 N ceiling at the 12.0mm kill radius --
-// restore once the mechanical envelope is mapped and fitted).
-const double BOUNDARY_R = 0.006;
+// Virtual boundary pulled 0.5mm inside the physical workspace: the boundary
+// spring (see StartHaptics) reaches the 8 N force ceiling exactly at the
+// 12.0mm kill radius, so no reachable pose ever needs the device to exceed
+// MAX_FORCE. The usable workspace is +-11.5mm (x750 scale: +-8.6 SOFA
+// units). (The 6mm diagnostic sphere used during the grinding bisection is
+// retired -- the noise was the hold/wall chatter, not this wall; see the
+// ARCHITECTURE.md grinding post-mortem.)
+const double BOUNDARY_R = 0.0115;
 const double MAX_FORCE = 8.0;       // Safety clamp (Newtons)
 const double STIFFNESS_MAX = 4000.0; // Max stiffness for force rendering
 
@@ -512,18 +510,17 @@ int StartHaptics() {
     // session before the wall would need to exceed the force cap (and before
     // the ~12.2mm stator). The 1 N mass bias parks the flotor at ~11.56mm.
     // d=60 keeps the landing/park well damped (zeta ~0.4 with the servo's
-    // d=30).
-    // BISECTION RUN B: the stiff BOUNDARY gainset write is SKIPPED -- the
-    // controller runs its default (weak/underdamped) boundary gains, exactly
-    // like v1. Only change vs Run A (still grinding there), so if the wall
-    // press goes quiet/mushy-without-grinding, the stiff wall's discontinuous
-    // d=60 engagement is convicted (H3) and the fix is a wall with
-    // continuous engagement (d=0 test -> p ladder -> tick-side software
-    // boundary with one-way damping). Diagnostic config, NOT production:
-    // expect a soft squishy wall.
+    // d=30). (Exonerated of the grinding by bisection Run B: the noise
+    // persisted on controller-default gains and was the hold/wall chatter.)
+    ml_gain_vec_t boundary_gains = {0};
+    for (int i = 0; i < 3; i++) {
+        boundary_gains.values[i].p = 16000;
+        boundary_gains.values[i].d = 60;
+    }
+    ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_BOUNDARY, boundary_gains);
     ml_SetBoundaryRadius(device_hdl, BOUNDARY_R);
-    printf("[HapticDriver] BISECTION RUN B: %.1fmm sphere with CONTROLLER-DEFAULT boundary gains (stiff p=16000/d=60 write skipped)\n",
-           BOUNDARY_R * 1000.0);
+    printf("[HapticDriver] boundary: %.1fmm sphere (production), gains p=%.0f d=%.0f\n",
+           BOUNDARY_R * 1000.0, boundary_gains.values[0].p, boundary_gains.values[0].d);
     fflush(stdout);
 
     // 4. Gravity Calibration -- sanity-checked against known-good envelopes.
