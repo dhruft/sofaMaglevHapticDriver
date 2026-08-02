@@ -106,7 +106,7 @@ Every millisecond, on the RPC callback thread:
    place the device↔SOFA mapping lives (the offset used to be skipped here, a
    latent 1 kHz force error whenever `positionOffset ≠ 0`). Reciprocity too:
    `f /= scale`, `τ /= angleScale`, so perceived stiffness is independent of
-   the motion-scaling factors. **Torques come back but are not rendered** (§6).
+   the motion-scaling factors. **Torques render via the desrot trick** (§6).
 4. **Damping** — `f -= v · damping` (0.01 in the scene). Dissipates the energy
    the zero-order hold injects into stiff contact.
 5. **Clamp** — ±8 N per axis (`MAX_FORCE`).
@@ -233,8 +233,21 @@ despos clamp through the k=4000 servo) — not implemented in v1.
 
 Every axis carries the calibrated gravity feed-forward
 (`ml_FindGravity`, with `gravity.z − 1.0` to give the tool ~1 N of perceived
-mass). **Torques from the wrench are computed but not rendered** (see the
-post-mortem below).
+mass).
+
+**Torque rendering (rotational force feedback).** The wrench torques render
+through the rotational version of the desired-position trick: the rot target
+becomes `τ/p` instead of 0, so the servo torque is `p·(desrot − rot) =
+τ − p·rot` — the hold-to-level behavior with the contact torque superimposed.
+Anti-chatter by construction (grinding post-mortem): the *gains stay
+constant*; only the target moves, smoothly and bounded — the same
+architecture as the translational spring, which stayed quiet at 11 N. Offsets
+cap at `MAX_ROT_OFFSET` (1°, i.e. 0.87 N·m tilt / 0.17 N·m yaw), and the
+travel-guard loop still clamps the final targets to the ±4/6° limits. Free
+space: τ=0 → desrot=0 → launch/park identical to the verified-quiet build.
+The wrench torques are logged per tick (`TqX/Y/Z` in `haptic_log.csv`) —
+watch rotational roughness there for any sim-side torque-loop oscillation
+(the one new risk class; tune scene `forceCoef` down if it appears).
 
 **Fault policy: fail fast.** On any controller fault the driver stops the tick,
 prints the decoded fault, dumps `haptic_log.csv`, and `exit(1)`s — a faulted
@@ -501,16 +514,16 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 
 ## 12. Known Limitations / Sharp Edges
 
-1. **Rotation is input-only.** The handle orientation (`angleScale`-scaled)
-   drives the ghost quaternion, the instrument rotates, and contacts made by
-   the rotated tool render as *forces* — but **torques are not rendered back**
-   (computed by `computeHapticWrench`, then dropped): rendering them via
-   desrot offsets was part of the reverted gating experiment (§6 post-mortem)
-   and needs a hardware-in-the-loop bring-up. The rotational holding gains
-   (50/50/10 → level) also mean the handle springs back when released. Other
-   rotation caveats: the sweep proxy clamps only the *center* translation
-   (fast spins of a long tool can tunnel the tip), and
-   `createQuaterFromEuler` order error is a few % at ±5°×angleScale.
+1. **Rotation range is small and spring-loaded.** The handle orientation
+   (`angleScale`-scaled) drives the ghost quaternion, and wrench torques now
+   render back (§6 torque rendering). Remaining caveats: the physical
+   rotation range is only ±4–6° (sensing envelope) — `angleScale` provides
+   the virtual range; the stiff 50/50/10 hold means the handle springs level
+   when released and free rotation costs torque (a modal soft-rotation
+   scheme — stiff when parked, soft+edge-damped when held — is the designed
+   follow-up); the sweep proxy clamps only the *center* translation (fast
+   spins of a long tool can tunnel the tip); and `createQuaterFromEuler`
+   order error is a few % at ±5°×angleScale.
 2. **Log buffer**: now a fixed-capacity ring (100 s, overwrite-oldest) — no
    reallocation inside the tick, and a long session keeps the newest 100 s.
    Remaining hazard: the 10 ms grace sleep in `StopHaptics` is only a

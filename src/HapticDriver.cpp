@@ -47,6 +47,12 @@ const double ROT_WALL_D = 1.0;       //   and damping (Nms/rad)
 // 0.5 -> 1.0 deg after the Run B chatter analysis for a gentler engagement.
 const double ROT_WALL_RAMP = 0.0174533;   // rad (1.0 deg)
 
+// Torque rendering: max commanded desired-rotation offset per axis. Caps the
+// rendered torque at hold_p * MAX_ROT_OFFSET (0.87 Nm tilt @ p=50, 0.17 Nm
+// yaw @ p=10) and bounds how far the wrench can push the rot target -- 1 deg
+// against the 4 deg travel limit.
+const double MAX_ROT_OFFSET = 0.0174533;  // rad (1.0 deg)
+
 // Coupled pose envelope: translation and tilt consume the SAME stator air-gap
 // clearance, so the tilt allowance must shrink as the flotor moves sideways
 // toward the rim -- hardware testing showed the flotor grinds the stator when
@@ -106,6 +112,7 @@ struct HapticLogEntry {
     double px, py, pz;                // flotor position (m)
     double rx, ry, rz;                // flotor rotation (rad)
     double fx, fy, fz;                // clamped rendered force (N)
+    double tqx, tqy, tqz;             // wrench torques from the sim (N.m)
     double r3, rh;                    // 3D / horizontal radius (m)
     double tiltAllow;                 // coupled-envelope tilt limit (rad)
     unsigned char wall;               // tilt wall engaged this tick
@@ -136,7 +143,7 @@ static void DumpHapticLog() {
     // Using a hardcoded path for SSH reliability
     std::ofstream outFile("haptic_log.csv");
     if (outFile.is_open()) {
-        outFile << "Time,Xmm,Ymm,Zmm,RXdeg,RYdeg,RZdeg,Fx,Fy,Fz,R3mm,RHmm,AllowDeg,Wall,Btn,ForceNorm,dampedForceNorm,clampedForceNorm\n";
+        outFile << "Time,Xmm,Ymm,Zmm,RXdeg,RYdeg,RZdeg,Fx,Fy,Fz,TqX,TqY,TqZ,R3mm,RHmm,AllowDeg,Wall,Btn,ForceNorm,dampedForceNorm,clampedForceNorm\n";
         // Chronological order: if the ring wrapped, the oldest entry is at
         // g_logWrite; otherwise the buffer is already in order from 0.
         const size_t n = g_logBuffer.size();
@@ -147,6 +154,7 @@ static void DumpHapticLog() {
                     << e.px*1000.0 << "," << e.py*1000.0 << "," << e.pz*1000.0 << ","
                     << e.rx*RAD2DEG << "," << e.ry*RAD2DEG << "," << e.rz*RAD2DEG << ","
                     << e.fx << "," << e.fy << "," << e.fz << ","
+                    << e.tqx << "," << e.tqy << "," << e.tqz << ","
                     << e.r3*1000.0 << "," << e.rh*1000.0 << ","
                     << e.tiltAllow*RAD2DEG << ","
                     << (int)e.wall << "," << (int)e.btn << ","
@@ -250,10 +258,10 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     last_raw_x = raw_x; last_raw_y = raw_y; last_raw_z = raw_z;
     first_tick = false;
 
-    // 3. REACH INTO SOFA AND COMPUTE LCP FORCE
-    // (via the wrench path: scale, positionOffset and angleScale are applied
-    // inside computeHapticWrench. Torques come back too but are NOT rendered --
-    // device-side rendering is the original, proven always-on servo below.)
+    // 3. REACH INTO SOFA AND COMPUTE LCP WRENCH
+    // (scale, positionOffset and angleScale are applied inside
+    // computeHapticWrench. Forces render through the translational despos
+    // trick; torques render through the rotational desrot trick below.)
     double fx = 0, fy = 0, fz = 0;
     double tx = 0, ty = 0, tz = 0;
     if (sofa::component::controller::SOFAHapticDevice::s_instance) {
@@ -326,6 +334,21 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     gains.values[3].p = 50.0; gains.values[3].d = 0.40;
     gains.values[4].p = 50.0; gains.values[4].d = 0.40;
     gains.values[5].p = 10.0; gains.values[5].d = 0.40;
+
+    // TORQUE RENDERING (step 1 of the rotation roadmap): superimpose the
+    // wrench torques on the level hold via the desired-rotation trick.
+    // Target = tau/p, so servo torque = p*(desrot - rot) = tau - p*rot: the
+    // hold-to-level behavior is preserved with the contact torque added on
+    // top. NOTE the anti-chatter design (grinding post-mortem): the GAINS
+    // stay constant -- what moves is the TARGET, smoothly and bounded (the
+    // same architecture as the translational spring, quiet at 11 N; chatter
+    // needed a gain cliff plus dwell at it). Offsets are capped at
+    // MAX_ROT_OFFSET and the travel-guard loop below still clamps the final
+    // targets to the +-4/6 deg limits. Free space: tau = 0 -> desrot = 0 ->
+    // launch/park behavior identical to the proven Run E build.
+    despos.values[3] = (float)Clamp(tx / gains.values[3].p, MAX_ROT_OFFSET);
+    despos.values[4] = (float)Clamp(ty / gains.values[4].p, MAX_ROT_OFFSET);
+    despos.values[5] = (float)Clamp(tz / gains.values[5].p, MAX_ROT_OFFSET);
 
     // HARD ROTATIONAL LIMIT -- software layer, runs EVERY tick, independent of
     // whether the controller-side ml_ConstrainAxis walls took effect:
@@ -415,6 +438,7 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     entry.px = raw_x; entry.py = raw_y; entry.pz = raw_z;
     entry.rx = pos_ptr->values[3]; entry.ry = pos_ptr->values[4]; entry.rz = pos_ptr->values[5];
     entry.fx = fx; entry.fy = fy; entry.fz = fz;
+    entry.tqx = tx; entry.tqy = ty; entry.tqz = tz;
     entry.r3 = r3; entry.rh = rh;
     entry.tiltAllow = tiltAllow;
     entry.wall = coupledWallOn ? 1 : 0;
@@ -550,7 +574,7 @@ int StartHaptics() {
     // clamp + ramped emergency gains p=300, proven holding 6.16 deg on
     // hardware) + coupled tilt envelope + fail-fast fault handler +
     // workspace kill switch.
-    printf("[HapticDriver] RUN E (fix candidate): bunny touch-mode holds 50/50/10 d=0.4, wall ramp 1.0 deg; ml_ConstrainAxis still disarmed (software walls only)\n");
+    printf("[HapticDriver] holds 50/50/10 d=0.4 (production) + TORQUE RENDERING (desrot trick, offset cap 1.0 deg); software walls only, ramp 1.0 deg\n");
     fflush(stdout);
 
     // 5. Start Loop (g_running must be set before the tick is registered)
