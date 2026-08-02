@@ -235,24 +235,28 @@ Every axis carries the calibrated gravity feed-forward
 (`ml_FindGravity`, with `gravity.z − 1.0` to give the tool ~1 N of perceived
 mass).
 
-**Torque rendering (rotational force feedback) — scaling fixed, in log-only
-bring-up.** The mechanism (rot target = `τ/p`, hold-to-level plus contact
-torque, constant gains, `MAX_ROT_OFFSET` = 1° cap, travel-guard clamps still
-applied) sits behind `TORQUE_RENDER` in the tick, currently **false**.
-History: the first attempt reproduced the grinding because
-`computeHapticWrench` divided sim torques by `angleScale` — but sim torques
-carry a sim-LENGTH dimension, so that mapping was orders of magnitude too
-large (recorder: mean |Tq| 2.4–8.4 N·m at 0.08–0.18 N of contact). Torques
-that size saturate the offset cap and every sign-flicker of the contact
-solution slams the target rail-to-rail — a *discontinuously moving target is
-as bad as jumping gains*. The mapping is now energy-consistent: device work
-= sim work / scale² ⇒ `τ_dev = τ_sim · angleScale / scale²`, exposed as the
-scene-tunable `torqueScale` Data (default 1e-5 ≈ the consistent value at
-scale=750/angleScale=5). **Bring-up protocol (standing rule for any new
-feedback path): log-only first.** Run a contact session with rendering OFF,
-verify `TqX/Y/Z` in `haptic_log.csv` are milli-N·m-scale and smooth (target:
-a full 8 N tip press ≈ 0.1–0.3 N·m — raise `torqueScale` toward that
-deliberately), then flip `TORQUE_RENDER` on.
+**Torque rendering (rotational force feedback) — LIVE.** The wrench torques
+render via the rotational desired-position trick: rot target = `τ/p` instead
+of 0, so servo torque = `τ − p·rot` — hold-to-level with the contact torque
+superimposed. Gains stay constant (no cliff); offsets cap at
+`MAX_ROT_OFFSET` (1° ⇒ 0.87 N·m tilt / 0.17 N·m yaw ceiling) and the
+travel-guard clamps still apply. Free space: τ=0 ⇒ identical to the
+verified-quiet build.
+
+Scaling (the part that originally ground): sim torques carry a sim-LENGTH
+dimension, so the first mapping (`τ/angleScale`) was orders of magnitude too
+large — 2.4–8.4 N·m at 0.1 N of contact, saturating the offset cap so every
+contact-solution sign-flicker slammed the target rail-to-rail (*a
+discontinuously moving target is as bad as jumping gains*). The
+energy-consistent mapping (device work = sim work / scale² ⇒ `τ_dev = τ_sim
+· angleScale / scale²` ≈ 1e-5 at scale=750/angleScale=5) is exposed as the
+scene-tunable `torqueScale` Data. Log-only verification measured milli-N·m
+magnitudes tracking force cleanly (jitter 59 µN·m mean, sign flips 1% at
+negligible amplitude); the scene then runs `torqueScale="3e-4"` — a
+deliberate 30× feel gain over physical: hard 8 N press ≈ 0.15 N·m,
+session-max event 0.54 N·m, inside the clamp ceiling. **Standing rule bought
+here: bring up any new feedback path LOG-ONLY first** — verify magnitudes
+and smoothness in the `TqX/Y/Z` CSV columns before rendering.
 
 **Fault policy: fail fast.** On any controller fault the driver stops the tick,
 prints the decoded fault, dumps `haptic_log.csv`, and `exit(1)`s — a faulted

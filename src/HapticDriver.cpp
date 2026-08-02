@@ -335,23 +335,21 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     gains.values[4].p = 50.0; gains.values[4].d = 0.40;
     gains.values[5].p = 10.0; gains.values[5].d = 0.40;
 
-    // TORQUE RENDERING -- DISABLED pending the torque-scaling fix. First
-    // hardware attempt reproduced the grinding, and the recorder showed why:
-    // the wrench torque path is mis-scaled by orders of magnitude (mean
-    // |Tq| = 2.4-8.4 N.m at only 0.08-0.18 N of contact force -- a fraction
-    // of a newton of grazing contact cannot produce eight newton-meters).
-    // Torques that size instantly saturate the MAX_ROT_OFFSET clamp, and
-    // every sign flicker in the contact solution slams the rot target
-    // rail-to-rail: a +-1 deg square wave into the p=50 servo at solver rate
-    // -- acoustically the same chatter as the hold/wall grinding. A target
-    // moving DISCONTINUOUSLY is as bad as gains jumping; the anti-chatter
-    // argument only holds once torque magnitudes are sane.
-    // Bring-up plan: fix the reciprocity scaling in computeHapticWrench
-    // (divide-by-angleScale is wrong; device torque must map through the
-    // motion scaling so a full-force tip press renders ~0.1-0.3 N.m), verify
-    // magnitudes in the TqX/Y/Z log columns with rendering still OFF, then
-    // re-enable.
-    const bool TORQUE_RENDER = false;
+    // TORQUE RENDERING -- ENABLED after the two-stage bring-up:
+    // 1. The original tau/angleScale mapping was orders of magnitude too
+    //    large (2.4-8.4 N.m at 0.1 N contact -> clamp saturation -> the rot
+    //    target slammed rail-to-rail -> grinding). Fixed in
+    //    computeHapticWrench: tau_dev = tau_sim * torqueScale (energy-
+    //    consistent base ~1e-5 at scale=750/angleScale=5).
+    // 2. Log-only verification (rendering off): milli-N.m magnitudes
+    //    tracking force cleanly (lever 1-6mm device-space), jitter mean
+    //    59 uN.m, sign flips 1% of contact ticks at negligible amplitude.
+    // Scene runs torqueScale=3e-4 (deliberate 30x feel gain over physical):
+    // hard 8 N press ~0.15 N.m, session-max event 0.54 N.m -- inside the
+    // 0.87 N.m tilt clamp ceiling. Lesson kept: bring up any new feedback
+    // path LOG-ONLY first; a discontinuously moving target is as bad as
+    // jumping gains.
+    const bool TORQUE_RENDER = true;
     if (TORQUE_RENDER) {
         despos.values[3] = (float)Clamp(tx / gains.values[3].p, MAX_ROT_OFFSET);
         despos.values[4] = (float)Clamp(ty / gains.values[4].p, MAX_ROT_OFFSET);
@@ -582,7 +580,7 @@ int StartHaptics() {
     // clamp + ramped emergency gains p=300, proven holding 6.16 deg on
     // hardware) + coupled tilt envelope + fail-fast fault handler +
     // workspace kill switch.
-    printf("[HapticDriver] holds 50/50/10 d=0.4 (production); torque rendering OFF (mis-scaled wrench torques, see Tq log columns); software walls only, ramp 1.0 deg\n");
+    printf("[HapticDriver] holds 50/50/10 d=0.4 (production); TORQUE RENDERING ON (desrot trick, offset cap 1.0 deg, scene torqueScale); software walls only, ramp 1.0 deg\n");
     fflush(stdout);
 
     // 5. Start Loop (g_running must be set before the tick is registered)
