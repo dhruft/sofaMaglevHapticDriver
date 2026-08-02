@@ -40,6 +40,7 @@ SOFAHapticDevice::SOFAHapticDevice()
     , d_targetForce(initData(&d_targetForce, "targetForce", "Force to apply back to device"))
     , d_scale(initData(&d_scale, 1.0, "scale", "Motion scaling factor"))
     , d_angleScale(initData(&d_angleScale, 5.0, "angleScale", "Rotation scaling factor: virtual rotation = device rotation * angleScale (device travel is only ~+-5 deg)"))
+    , d_torqueScale(initData(&d_torqueScale, 1e-5, "torqueScale", "Device torque [N.m] = sim wrench torque * torqueScale. Energy-consistent value is angleScale/scale^2 (~9e-6 at scale=750, angleScale=5); raise deliberately for stronger torque feel AFTER verifying magnitudes in the haptic_log Tq columns"))
     , d_positionOffset(initData(&d_positionOffset, sofa::type::Vec3d(0,0,0), "positionOffset", "Offset added to device position in SOFA coordinates"))
     , d_dampingForce(initData(&d_dampingForce, 0.0001, "damping", "Default damping applied to the force feedback"))
     , l_forceFeedback(initLink("forceFeedBack", "Link to the LCPForceFeedback component"))
@@ -94,6 +95,7 @@ void SOFAHapticDevice::init()
     // tick starts firing (StartHaptics registers it).
     m_scale.store(d_scale.getValue());
     m_angleScale.store(d_angleScale.getValue());
+    m_torqueScale.store(d_torqueScale.getValue());
     const sofa::type::Vec3d& off = d_positionOffset.getValue();
     for (int i = 0; i < 3; ++i)
         m_offset[i].store(off[i]);
@@ -140,6 +142,7 @@ void SOFAHapticDevice::reinit()
     SetScalingFactor(d_scale.getValue());
     m_scale.store(d_scale.getValue());
     m_angleScale.store(d_angleScale.getValue());
+    m_torqueScale.store(d_torqueScale.getValue());
     const sofa::type::Vec3d& off = d_positionOffset.getValue();
     for (int i = 0; i < 3; ++i)
         m_offset[i].store(off[i]);
@@ -496,7 +499,6 @@ void SOFAHapticDevice::computeHapticWrench(
     if (!m_forceFeedback) return;
 
     const double scale = m_scale.load();
-    const double angleScale = m_angleScale.load();
 
     // Same device->SOFA mapping as handleEvent: scaled position + offset, scaled
     // orientation. Evaluating the LCP at the offset position matters: the ghost
@@ -513,13 +515,26 @@ void SOFAHapticDevice::computeHapticWrench(
     m_forceFeedback->computeWrench(world_H_tool, V, W);
 
     // Reciprocity: positions are scaled up going in, so forces are scaled down
-    // coming out (and angles/torques likewise) -- perceived stiffness stays
-    // independent of the motion-scaling factors. Device and SOFA frames are
-    // axis-aligned, so components map 1:1.
+    // coming out -- perceived stiffness stays independent of the motion
+    // scaling. Device and SOFA frames are axis-aligned, so components map 1:1.
+    //
+    // TORQUES ARE DIFFERENT: sim torque units are (sim force x sim LENGTH), so
+    // the old tau/angleScale mapping was wrong by orders of magnitude
+    // (hardware-measured: 2.4-8.4 N.m commanded at 0.08-0.18 N of contact --
+    // it ground the flotor). The energy-consistent mapping follows from
+    // device work = sim work / scale^2 (which the force path implies):
+    //   tau_dev * dTheta_dev = tau_sim * dTheta_sim / scale^2
+    //   dTheta_sim = angleScale * dTheta_dev
+    //   => tau_dev = tau_sim * angleScale / scale^2   (~9e-6 at 750/5)
+    // torqueScale is that factor as an explicit, scene-tunable Data (default
+    // 1e-5): raise it deliberately for stronger torque feel ONLY after the
+    // haptic_log Tq columns confirm sane magnitudes (target: a full 8 N tip
+    // press ~0.1-0.3 N.m).
+    const double torqueScale = m_torqueScale.load();
     const sofa::type::Vec3d& F = W.getForce();
     const sofa::type::Vec3d& T = W.getTorque();
-    fx = F[0] / scale;      fy = F[1] / scale;      fz = F[2] / scale;
-    tx = T[0] / angleScale; ty = T[1] / angleScale; tz = T[2] / angleScale;
+    fx = F[0] / scale;       fy = F[1] / scale;       fz = F[2] / scale;
+    tx = T[0] * torqueScale; ty = T[1] * torqueScale; tz = T[2] * torqueScale;
 }
 
 void SOFAHapticDevice::handleEvent(sofa::core::objectmodel::Event* event) {

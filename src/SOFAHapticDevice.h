@@ -36,8 +36,10 @@ public:
     // Applies scale/positionOffset/angleScale internally (cached atomics, so the
     // haptic thread never touches SOFA Data), runs the LCP mini-solve via
     // LCPForceFeedback<Rigid3>::computeWrench, and returns the wrench in DEVICE
-    // units: forces in N (divided by scale) and torques in Nm (divided by
-    // angleScale) -- virtual-work reciprocity.
+    // units: forces in N (divided by scale) and torques in Nm (multiplied by
+    // torqueScale -- sim torques carry a sim-LENGTH dimension, so the old
+    // divide-by-angleScale was orders of magnitude too large; see the
+    // derivation in the .cpp).
     void computeHapticWrench(double rawX, double rawY, double rawZ,
                              double rotX, double rotY, double rotZ,
                              double& fx, double& fy, double& fz,
@@ -55,6 +57,7 @@ public:
     Data<sofa::type::vector<sofa::type::Vec3d>> d_targetForce;
     Data<double> d_scale;
     Data<double> d_angleScale;      ///< virtual rotation = device rotation * angleScale (bunny uses 5x)
+    Data<double> d_torqueScale;     ///< device torque [N.m] = sim wrench torque * torqueScale (see computeHapticWrench)
     Data<sofa::type::Vec3d> d_positionOffset;
     Data<double> d_k;
     Data<double> d_d;
@@ -110,6 +113,7 @@ private:
     // SetScalingFactor push: GUI edits take effect on reinit.
     std::atomic<double> m_scale{1.0};
     std::atomic<double> m_angleScale{1.0};
+    std::atomic<double> m_torqueScale{0.0};
     std::atomic<double> m_offset[3]{ {0.0}, {0.0}, {0.0} };
 
     // The single place the device->SOFA rotation convention lives (both threads use

@@ -235,20 +235,24 @@ Every axis carries the calibrated gravity feed-forward
 (`ml_FindGravity`, with `gravity.z − 1.0` to give the tool ~1 N of perceived
 mass).
 
-**Torque rendering (rotational force feedback) — DISABLED, mis-scaled.** The
-mechanism (rot target = `τ/p`, hold-to-level plus contact torque, constant
-gains, `MAX_ROT_OFFSET` = 1° cap, travel-guard clamps still applied) is
-implemented behind `TORQUE_RENDER` in the tick, currently **false**. The
-first hardware attempt reproduced the grinding and the recorder showed why:
-`computeHapticWrench`'s torque reciprocity (`τ / angleScale`) is wrong by
-orders of magnitude — mean |Tq| of 2.4–8.4 N·m at 0.08–0.18 N of contact
-force. Torques that size saturate the offset cap instantly and every
-sign-flicker of the contact solution slams the target rail-to-rail: a ±1°
-square wave into the p=50 servo — a *discontinuously moving target* is as
-bad as jumping gains (the anti-chatter argument requires sane magnitudes).
-Bring-up plan: fix the torque scaling (device torque must map through the
-motion scaling; a full 8 N tip press should render ~0.1–0.3 N·m), verify
-magnitudes in the `TqX/Y/Z` CSV columns with rendering OFF, then re-enable.
+**Torque rendering (rotational force feedback) — scaling fixed, in log-only
+bring-up.** The mechanism (rot target = `τ/p`, hold-to-level plus contact
+torque, constant gains, `MAX_ROT_OFFSET` = 1° cap, travel-guard clamps still
+applied) sits behind `TORQUE_RENDER` in the tick, currently **false**.
+History: the first attempt reproduced the grinding because
+`computeHapticWrench` divided sim torques by `angleScale` — but sim torques
+carry a sim-LENGTH dimension, so that mapping was orders of magnitude too
+large (recorder: mean |Tq| 2.4–8.4 N·m at 0.08–0.18 N of contact). Torques
+that size saturate the offset cap and every sign-flicker of the contact
+solution slams the target rail-to-rail — a *discontinuously moving target is
+as bad as jumping gains*. The mapping is now energy-consistent: device work
+= sim work / scale² ⇒ `τ_dev = τ_sim · angleScale / scale²`, exposed as the
+scene-tunable `torqueScale` Data (default 1e-5 ≈ the consistent value at
+scale=750/angleScale=5). **Bring-up protocol (standing rule for any new
+feedback path): log-only first.** Run a contact session with rendering OFF,
+verify `TqX/Y/Z` in `haptic_log.csv` are milli-N·m-scale and smooth (target:
+a full 8 N tip press ≈ 0.1–0.3 N·m — raise `torqueScale` toward that
+deliberately), then flip `TORQUE_RENDER` on.
 
 **Fault policy: fail fast.** On any controller fault the driver stops the tick,
 prints the decoded fault, dumps `haptic_log.csv`, and `exit(1)`s — a faulted
