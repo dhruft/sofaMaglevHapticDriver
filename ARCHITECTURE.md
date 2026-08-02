@@ -161,44 +161,53 @@ Why this beats raw force commands:
 - **Bounded failure** — max offset is 8 N / 4000 = **2 mm**, so a stale command
   can never fling the flotor across its 12 mm workspace.
 
-Rotation axes hold the handle level — **debug config: all three soft (p=10,
-d=0.4)** so the tilt envelopes can be probed like yaw's was. The production
-setting is bunny's touch-mode 50/50/10: tilt held stiff because tilting swings
-the LED spots off the lat cells → `SENSOR_OUT_OF_RANGE` fault → the controller
-cuts **all** forces (hardware-verified failure mode); restore it once the
-per-axis envelopes are mapped.
+Rotation axes hold the handle level — **bunny's touch-mode 50/50/10 (d=0.4),
+production setting, hardware-verified quiet**. The stiffness is not a feel
+preference, it is chatter prevention: a stiff tilt hold keeps hand torque
+under hard presses at ~1° of tilt, so the emergency walls below never engage.
+A soft hold (the retired p=10 debug config) lets the same hand torque carry
+the handle to 4–5°, where the p=300 wall fights the hand at audio rates —
+that WAS the "grinding" noise (see the grinding post-mortem below). Stiff
+tilt holds also keep the LED spots on the lat cells (tilting far enough off
+→ `SENSOR_OUT_OF_RANGE` → the controller cuts **all** forces).
 
 **Axis mapping (hardware-confirmed, matches the enum):** `values[3]` =
 forward/back (toward/away) tilt about x, `values[4]` = side-to-side tilt
 about y, `values[5]` = clockwise/counterclockwise twist (yaw) about vertical.
 
-A **two-layer rotational travel guard** backs the hold up (permanent,
-hardware-derived limits: **±4° tilt** (`ROT_LIMIT_TILT`, axes 3/4), **±6° yaw**
-(`ROT_LIMIT_YAW`)): (1) controller-side `ml_ConstrainAxis` walls with a stiff
-damped CONSTRAINED gainset (p=200, d=0.5), and (2) a per-tick software wall
-that unconditionally clamps every commanded desired rotation to its limit and,
-if the *measured* rotation exceeds it, pins that axis's servo target at the
-limit with emergency gains (p=300) — total torque saturates at the coil
-current limits. A 50 Hz `[rot]` attitude/position trace runs continuously as a
-flight recorder, and the fault handler prints the last pose. Constraint
-returns are checked and the applied limits printed at startup. (Do **not**
-verify via `ml_GetAxisModes`: it segfaults inside this client library's own
-RPC serializer — see §12.)
+A **software-only rotational travel guard** backs the hold up (limits: **±4°
+tilt** (`ROT_LIMIT_TILT`, axes 3/4), **±6° yaw** (`ROT_LIMIT_YAW`)): a
+per-tick wall that unconditionally clamps every commanded desired rotation to
+its limit and, if the *measured* rotation exceeds it, blends that axis's
+gains continuously (over `ROT_WALL_RAMP` = 1°) up to emergency values (p=300)
+with the servo target pinned at the limit — total torque saturates at the
+coil current limits. The controller-side machinery (`ml_ConstrainAxis` +
+CONSTRAINED gainset) is **deliberately disarmed**: the grinding bisection
+exonerated it as the noise source, but keeping enforcement in our tick
+removes a controller unknown — its gainset arbitration cannot even be
+inspected (`ml_GetAxisModes` segfaults inside this client library's own RPC
+serializer — see §12), and a sparse CONSTRAINED vector (we only filled the
+rotational axes; bunny fills all six, `bunny.cpp:1544`) is a standing
+foot-gun. A 50 Hz `[rot]` attitude/position trace runs continuously as a
+flight recorder, and the fault handler prints the last pose.
 
-**Coupled pose envelope (tilt vs. horizontal radius).** Hardware testing
-showed the real near-limit failure is *mechanical*: the flotor shell floats in
-a narrow stator air gap, translation consumes gap clearance, and tilt tips the
-shell rim into what's left — tilting while near the workspace rim grinds the
-flotor against the stator (and sometimes faults) even though position (<12 mm)
-and tilt (<6°) are each inside their per-axis limits. No set of independent
-per-axis limits can prevent this (bunny has the same blind spot —
-`bunny.cpp:790` "todo: constrain the box as well" — and `ml_ConstrainAxis`
-limits are static scalars), so the tick's software wall uses a **dynamic tilt
-limit**: full `ROT_LIMIT_TILT` (4°) inside `TILT_FREE_R` (6 mm), tapering
-linearly to **zero** at `TILT_ZERO_R` (11.5 mm) — at and past that radius the
-flotor is held level. Attitude yields, translation stays free — drifting
-outward while tilted levels the handle instead of grinding. Yaw is exempt
-(twist doesn't tip the rim into the gap; 6.16° yaw is proven safe).
+**Coupled pose envelope (tilt vs. horizontal radius).** The tick's software
+wall uses a **dynamic tilt limit**: full `ROT_LIMIT_TILT` (4°) inside
+`TILT_FREE_R` (6 mm), tapering linearly to **zero** at `TILT_ZERO_R`
+(11.5 mm) — at and past that radius the flotor is held level. Attitude
+yields, translation stays free. Yaw is exempt (twist doesn't tip the rim
+into the gap; 6.16° yaw is proven safe). Rationale: the flotor shell floats
+in a narrow stator air gap; translation consumes gap clearance and tilt tips
+the shell rim into what's left, so tilt near the rim risks metal contact
+that no set of independent per-axis limits can prevent (`ml_ConstrainAxis`
+limits are static scalars; bunny has the same blind spot — `bunny.cpp:790`
+"todo: constrain the box as well"). **Caveat after the grinding post-mortem:
+the envelope's original supporting evidence is now suspect** — most "grinding
+at the rim while tilted" events turned out to be hold/wall chatter, and the
+only *confirmed* metal contact was translational (pushing 0.2–0.3 mm through
+a weak boundary wall at ~12.2 mm). The envelope stays as cheap insurance;
+the planned perimeter-mapping run (now meaningful, since chatter no longer
+contaminates the vibration signal) will decide whether it can be relaxed.
 
 Two hardware-taught details of that wall:
 
@@ -210,9 +219,11 @@ Two hardware-taught details of that wall:
   into the resting flotor the moment the scene opened (continuous horrible
   noise, handle untouched). **Any guard must leave the rest pose force-free.**
 - **Wall gains blend in continuously** (hold gains at the limit → full
-  p=300/d=1.0 over `ROT_WALL_RAMP` = 0.5° of excess). The original hard
-  10↔300 gain switch at the boundary chatters audibly at 1 kHz; a continuous
-  torque law cannot.
+  p=300/d=1.0 over `ROT_WALL_RAMP` = 1° of excess). A hard gain switch at
+  the boundary chatters audibly at 1 kHz; a continuous torque law cannot.
+  (The ramp softens engagement — but the real chatter prevention is the
+  stiff hold keeping tilt away from the wall entirely; a ramped wall
+  fighting a hand that the soft hold let through still grinds.)
 
 The `[rot]` trace prints `|xy|` and the live `allow` limit plus a `*` when a
 tilt wall is engaged, so any remaining contact event yields the exact
@@ -237,6 +248,48 @@ lands the flotor, and exits rather than let it grind on the metal. The
 persistence window filters sensor blips and the damped landing overshoot;
 the parked-on-boundary depth (~11.56 mm under the 1 N bias) sits far below
 the threshold.
+
+### Post-mortem: the grinding noise (chatter, not metal)
+
+For weeks a "grinding" sound was chased as mechanical stator contact. A
+four-run bisection at a 6 mm test workspace (all suspects behind virtual
+walls, far from any metal) found the truth. **Root cause: the soft p=10
+debug attitude hold let ordinary hand torque tilt the handle to 4–5° during
+any hard press — where the p=300 software emergency wall then fought the
+hand at audio rates.** Rotation-dominant vibration, 10–13× baseline in the
+flight recorder, while the translational force stream stayed smooth even at
+11 N. Pressing anywhere (a wall, the skull) needs lateral force, which
+always arrives with wrist torque — hence "grinding whenever I press,
+worse the harder I push," misread as edge/metal contact.
+
+The fix (hardware-verified quiet): **bunny's touch-mode holds 50/50/10** —
+stiff enough that the same hand torque reaches only ~1° and the walls never
+engage. This is why bunny never grinds, and why the noise "appeared when
+rotations were added": the rotation era both armed the walls and (for
+envelope probing) softened the holds that keep hands away from them.
+
+Exonerated along the way, with evidence: the controller constraint machinery
+(Run A — disarmed, still ground; kept disarmed anyway, see travel guard),
+the stiff BOUNDARY gainset (Run B — default gains, still ground), the 6-DOF
+wrench force path (force jitter 0.05–0.07 N at 11 N loads), mechanical
+workspace limits (the 6 mm test itself), and a skewed gravity calibration
+(a real but separate bug, fixed with the calibration envelope check). The
+only confirmed metal contact in the whole saga: pushing 0.2–0.3 mm through
+the weak default boundary wall to ~12.2 mm, fixed by the stiff boundary
+gainset.
+
+Two rules this bought, at the price of two hardware falls (Run D):
+
+1. **A flotor parked mid-air on a virtual wall MUST keep an active attitude
+   hold.** Gravity ff balances the CoM tipping torque only at the
+   calibration attitude — an unstable equilibrium. Force-free rotations
+   tipped the parked flotor 0.5→15° over ~2 s until sensing died, all
+   forces cut, and it fell. (v1 got away with force-free rotations only
+   because its 12 mm boundary let the released flotor rest ON the physical
+   bowl, mechanically cradled.)
+2. **Emergency walls are for emergencies.** If a wall engages during normal
+   handling, the hold in front of it is too soft — fix the hold, don't tune
+   the wall.
 
 ### Post-mortem: why the gains must stay always-on (failed gating experiment)
 
@@ -399,19 +452,19 @@ for deformables/grazing (where the proxy doesn't pin). Data: `lookAhead`,
 ## 10. Lifecycle
 
 **Start** (`SOFAHapticDevice::init` → `StartHaptics`):
-connect → register button callback → `ml_Takeoff` (levitate to center) →
-**BOUNDARY gainset (p=16000, d=60 translational) + boundary radius 11.5 mm**
-(controller default boundary gains are too weak — the flotor pushed through
-the virtual wall onto the physical stator. The stiff wall 0.7 mm inside the
-metal reaches the 8 N force ceiling exactly at the 12.0 mm kill radius, so
-the wall never exceeds MAX_FORCE; the parked flotor rests at ~11.56 mm) →
-gravity calibration (`FindGravity`, **sanity-checked
-against the known-good envelope** — |x|≤0.5 N, |y|≤1.3 N, z∈[4.4, 5.4] N, up
-to 3 attempts, launch ABORTS on persistent failure: one bad run returned a
-phantom 1.2 N lateral ff that dragged the parked flotor around the bowl —
-then z−1, `DefyGravity`) → rotational travel guard (±4° tilt / ±6° yaw,
-CONSTRAINED gainset; returns checked, limits printed) → fault callback
-(fail-fast: decoded fault → log dump → `exit(1)`) →
+connect → register button + fault callbacks (fail-fast: decoded fault → log
+dump → `exit(1)`) → `ml_Takeoff` (levitate to center) → boundary radius
+(**CURRENT: 6 mm diagnostic sphere with controller-default gains** — the
+grinding-bisection test config; **production, pending restoration as two
+single-variable steps: stiff BOUNDARY gainset p=16000/d=60 then radius
+11.5 mm.** Rationale for the stiff wall: default gains let the flotor push
+0.2–0.3 mm through the virtual wall onto the ~12.2 mm stator; p=16000
+reaches the 8 N force ceiling exactly at the 12.0 mm kill radius) → gravity
+calibration (`FindGravity`, **sanity-checked against the known-good
+envelope** — |x|≤0.5 N, |y|≤1.3 N, z∈[4.4, 5.4] N, up to 3 attempts, launch
+ABORTS on persistent failure: one bad run returned a phantom 1.2 N lateral
+ff that dragged the parked flotor around the bowl — then z−1, `DefyGravity`)
+→ (no controller-side rotation constraints — software-only guard, see §6) →
 register 1 kHz tick → speed limits (10 m/s trans, 50 rad/s rot).
 
 **Stop** (`cleanup`/destructor → `StopHaptics`):
@@ -433,11 +486,11 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Viscous damping | `damping` (0.01) | Software term on top of the servo D-gain |
 | Force clamp | ±8 N/axis | Hardware safety; caps despos offset at 2 mm |
 | Rendering stiffness | k=4000, d=30 (always on) | The PD spring that realizes the force — and the flotor's stability when released (§6 post-mortem) |
-| Attitude hold | p=10 all axes (debug; production 50/50/10) | Keep the LED spots on the lat cells (tilt ⇒ SENSOR_OUT_OF_RANGE) |
-| Rotational travel guard | ±4° tilt, ±6° yaw (permanent) | Two layers: `ml_ConstrainAxis` walls (p=200) + per-tick software wall (p=300, blended in over 0.5° — hard gain switches chatter) + 50 Hz `[rot]` trace |
+| Attitude hold | 50/50/10, d=0.4 (bunny touch-mode, PRODUCTION) | Chatter prevention (hand torque stays ~1°, walls never engage — §6 grinding post-mortem), keeps LED spots on the lat cells, and REQUIRED for the mid-air park (zero rotational stiffness = flotor tips over and falls) |
+| Rotational travel guard | ±4° tilt, ±6° yaw, software-only | Per-tick wall: despos clamp + gains blended over 1° up to p=300 + 50 Hz `[rot]` trace. `ml_ConstrainAxis`/CONSTRAINED gainset deliberately disarmed (§6) |
 | Coupled pose envelope | tilt limit 4°→0° over **horizontal** radius 6→11.5 mm | Translation + tilt share the stator air gap — flotor held level at/past 11.5 mm sideways. Horizontal on purpose: the released flotor parks ~12 mm straight down, and the rest pose must stay force-free (§6) |
 | Fault policy | log dump + `exit(1)` | A faulted controller ignores all forces — never run a zombie session |
-| Boundary radius | 11.5 mm, BOUNDARY gainset p=16000/d=60 | Workspace wall that actually holds (default gains let the flotor onto the ~12.2 mm stator — grinding at launch/park/edge presses). 0.7 mm inside the metal; wall force hits the 8 N cap exactly at the 12.0 mm kill radius. Additive outside; always-on servo damps inside — no limit cycle |
+| Boundary radius | CURRENT: 6 mm diagnostic, default gains. Production (pending restore): 11.5 mm, BOUNDARY gainset p=16000/d=60 | Stiff wall holds where defaults let the flotor push onto the ~12.2 mm stator (the one confirmed metal contact). 0.7 mm inside the metal; wall force hits the 8 N cap exactly at the 12.0 mm kill radius. Additive outside; always-on servo damps inside — no limit cycle |
 | Gravity calibration check | \|x\|≤0.5, \|y\|≤1.3, z∈[4.4,5.4] N; 3 attempts, else abort | A skewed `FindGravity` (flotor disturbed mid-wiggle) once returned a phantom 1.2 N lateral push that dragged the parked flotor around the bowl |
 | Workspace kill switch | 3D radius > 12.0 mm for 10 ms → land + log dump + `exit(1)` | Last resort before the ~12.2 mm stator: better to end the session than grind the device. Fires exactly where the wall reaches the 8 N cap; park depth (~11.56 mm) far below the trigger |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |
@@ -454,7 +507,7 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
    (computed by `computeHapticWrench`, then dropped): rendering them via
    desrot offsets was part of the reverted gating experiment (§6 post-mortem)
    and needs a hardware-in-the-loop bring-up. The rotational holding gains
-   (p=10 → level) also mean the handle springs back when released. Other
+   (50/50/10 → level) also mean the handle springs back when released. Other
    rotation caveats: the sweep proxy clamps only the *center* translation
    (fast spins of a long tool can tunnel the tip), and
    `createQuaterFromEuler` order error is a few % at ±5°×angleScale.

@@ -212,19 +212,18 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
 4. **A fault cuts ALL forces** and the flotor drops dead until
    `ml_ResetFault` + re-takeoff (this driver instead fails fast: log dump +
    `exit(1)`). `SENSOR_OUT_OF_RANGE` is the one we hit in practice — from tilt.
-5. **Tilt + translation = mechanical stator contact.** The flotor shell and
-   stator share one narrow air gap: translation consumes gap clearance and
-   tilt tips the shell rim into what's left. Tilting near the workspace rim
-   *grinds the flotor on the stator* (audible; sometimes ends in
-   `SENSOR_OUT_OF_RANGE`) even with position and tilt each inside their
-   per-axis limits — and `ml_ConstrainAxis` limits are static scalars, so the
-   controller **cannot** express the needed coupled constraint. The driver
-   enforces it in the 1 kHz tick instead: tilt allowance tapers from 4°
-   (inside 6 mm **horizontal** radius) to **0°** at 11.5 mm — held level at
-   and past that radius; see `ARCHITECTURE.md` §6. Earlier
-   "anisotropic sensing envelope" observations (toward/away tilt faulting
-   before 5°) happened a few mm off-center and are at least partly this
-   mechanical coupling, not purely optical range.
+5. **"Grinding" is usually CONTROL CHATTER, not metal — check the servo
+   before blaming the stator.** A weeks-long hunt attributed a grinding
+   sound to mechanical stator contact; a bisection at a 6 mm workspace
+   (nowhere near metal) proved the sound was the rotational emergency wall
+   fighting hand torque let through by a too-soft attitude hold (see
+   `ARCHITECTURE.md` §6 grinding post-mortem). The only *confirmed* metal
+   contact was translational: pushing 0.2–0.3 mm through a weak default
+   boundary wall to ~12.2 mm. The tilt-vs-radius coupled envelope (tilt
+   allowance 4° → 0° from 6 → 11.5 mm horizontal radius) remains in the
+   driver as insurance — gap-clearance physics is real — but its original
+   supporting observations are contaminated by chatter; a perimeter-mapping
+   run with the quiet build will re-derive the true mechanical envelope.
 6. **Rotation index mapping — hardware-confirmed, the enum is correct:**
    `values[3]` = forward/back (toward/away) tilt (X_ROT), `values[4]` =
    side-to-side tilt (Y_ROT), `values[5]` = clockwise/counterclockwise twist
@@ -260,3 +259,18 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
     validates against the envelope, retries up to 3×, and aborts launch
     rather than run on a bad calibration. Keep hands off the handle during
     startup.
+11. **A flotor parked mid-air (on a virtual wall) MUST keep an active
+    rotational hold.** The rotational gravity ff entries balance the CoM
+    tipping torque only at the calibration attitude — an unstable
+    equilibrium. With zero rotational stiffness the parked flotor tips
+    0.5→15° over ~2 s, exits sensing, all forces cut, and it falls
+    (hardware-verified, twice). A flotor resting on the physical bowl (12 mm
+    boundary, à la v1/bunny idle) is mechanically cradled and survives
+    force-free rotations; a mid-air park does not. Also: always apply the
+    ff on all six axes — the rotational entries are anti-tipping torques,
+    not optional extras.
+12. **Attitude holds must be stiff enough that emergency walls never engage
+    in normal handling.** Hand torque during a hard press is ~0.5–1 Nm: at
+    hold p=10 that's 4–5° of tilt (into the walls → chatter = "grinding");
+    at bunny's touch-mode p=50 it's ~1° (walls untouched, quiet). If a wall
+    engages during normal use, stiffen the hold — don't tune the wall.
