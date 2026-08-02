@@ -235,19 +235,20 @@ Every axis carries the calibrated gravity feed-forward
 (`ml_FindGravity`, with `gravity.z − 1.0` to give the tool ~1 N of perceived
 mass).
 
-**Torque rendering (rotational force feedback).** The wrench torques render
-through the rotational version of the desired-position trick: the rot target
-becomes `τ/p` instead of 0, so the servo torque is `p·(desrot − rot) =
-τ − p·rot` — the hold-to-level behavior with the contact torque superimposed.
-Anti-chatter by construction (grinding post-mortem): the *gains stay
-constant*; only the target moves, smoothly and bounded — the same
-architecture as the translational spring, which stayed quiet at 11 N. Offsets
-cap at `MAX_ROT_OFFSET` (1°, i.e. 0.87 N·m tilt / 0.17 N·m yaw), and the
-travel-guard loop still clamps the final targets to the ±4/6° limits. Free
-space: τ=0 → desrot=0 → launch/park identical to the verified-quiet build.
-The wrench torques are logged per tick (`TqX/Y/Z` in `haptic_log.csv`) —
-watch rotational roughness there for any sim-side torque-loop oscillation
-(the one new risk class; tune scene `forceCoef` down if it appears).
+**Torque rendering (rotational force feedback) — DISABLED, mis-scaled.** The
+mechanism (rot target = `τ/p`, hold-to-level plus contact torque, constant
+gains, `MAX_ROT_OFFSET` = 1° cap, travel-guard clamps still applied) is
+implemented behind `TORQUE_RENDER` in the tick, currently **false**. The
+first hardware attempt reproduced the grinding and the recorder showed why:
+`computeHapticWrench`'s torque reciprocity (`τ / angleScale`) is wrong by
+orders of magnitude — mean |Tq| of 2.4–8.4 N·m at 0.08–0.18 N of contact
+force. Torques that size saturate the offset cap instantly and every
+sign-flicker of the contact solution slams the target rail-to-rail: a ±1°
+square wave into the p=50 servo — a *discontinuously moving target* is as
+bad as jumping gains (the anti-chatter argument requires sane magnitudes).
+Bring-up plan: fix the torque scaling (device torque must map through the
+motion scaling; a full 8 N tip press should render ~0.1–0.3 N·m), verify
+magnitudes in the `TqX/Y/Z` CSV columns with rendering OFF, then re-enable.
 
 **Fault policy: fail fast.** On any controller fault the driver stops the tick,
 prints the decoded fault, dumps `haptic_log.csv`, and `exit(1)`s — a faulted

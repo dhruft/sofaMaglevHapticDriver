@@ -335,20 +335,28 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     gains.values[4].p = 50.0; gains.values[4].d = 0.40;
     gains.values[5].p = 10.0; gains.values[5].d = 0.40;
 
-    // TORQUE RENDERING (step 1 of the rotation roadmap): superimpose the
-    // wrench torques on the level hold via the desired-rotation trick.
-    // Target = tau/p, so servo torque = p*(desrot - rot) = tau - p*rot: the
-    // hold-to-level behavior is preserved with the contact torque added on
-    // top. NOTE the anti-chatter design (grinding post-mortem): the GAINS
-    // stay constant -- what moves is the TARGET, smoothly and bounded (the
-    // same architecture as the translational spring, quiet at 11 N; chatter
-    // needed a gain cliff plus dwell at it). Offsets are capped at
-    // MAX_ROT_OFFSET and the travel-guard loop below still clamps the final
-    // targets to the +-4/6 deg limits. Free space: tau = 0 -> desrot = 0 ->
-    // launch/park behavior identical to the proven Run E build.
-    despos.values[3] = (float)Clamp(tx / gains.values[3].p, MAX_ROT_OFFSET);
-    despos.values[4] = (float)Clamp(ty / gains.values[4].p, MAX_ROT_OFFSET);
-    despos.values[5] = (float)Clamp(tz / gains.values[5].p, MAX_ROT_OFFSET);
+    // TORQUE RENDERING -- DISABLED pending the torque-scaling fix. First
+    // hardware attempt reproduced the grinding, and the recorder showed why:
+    // the wrench torque path is mis-scaled by orders of magnitude (mean
+    // |Tq| = 2.4-8.4 N.m at only 0.08-0.18 N of contact force -- a fraction
+    // of a newton of grazing contact cannot produce eight newton-meters).
+    // Torques that size instantly saturate the MAX_ROT_OFFSET clamp, and
+    // every sign flicker in the contact solution slams the rot target
+    // rail-to-rail: a +-1 deg square wave into the p=50 servo at solver rate
+    // -- acoustically the same chatter as the hold/wall grinding. A target
+    // moving DISCONTINUOUSLY is as bad as gains jumping; the anti-chatter
+    // argument only holds once torque magnitudes are sane.
+    // Bring-up plan: fix the reciprocity scaling in computeHapticWrench
+    // (divide-by-angleScale is wrong; device torque must map through the
+    // motion scaling so a full-force tip press renders ~0.1-0.3 N.m), verify
+    // magnitudes in the TqX/Y/Z log columns with rendering still OFF, then
+    // re-enable.
+    const bool TORQUE_RENDER = false;
+    if (TORQUE_RENDER) {
+        despos.values[3] = (float)Clamp(tx / gains.values[3].p, MAX_ROT_OFFSET);
+        despos.values[4] = (float)Clamp(ty / gains.values[4].p, MAX_ROT_OFFSET);
+        despos.values[5] = (float)Clamp(tz / gains.values[5].p, MAX_ROT_OFFSET);
+    }
 
     // HARD ROTATIONAL LIMIT -- software layer, runs EVERY tick, independent of
     // whether the controller-side ml_ConstrainAxis walls took effect:
@@ -574,7 +582,7 @@ int StartHaptics() {
     // clamp + ramped emergency gains p=300, proven holding 6.16 deg on
     // hardware) + coupled tilt envelope + fail-fast fault handler +
     // workspace kill switch.
-    printf("[HapticDriver] holds 50/50/10 d=0.4 (production) + TORQUE RENDERING (desrot trick, offset cap 1.0 deg); software walls only, ramp 1.0 deg\n");
+    printf("[HapticDriver] holds 50/50/10 d=0.4 (production); torque rendering OFF (mis-scaled wrench torques, see Tq log columns); software walls only, ramp 1.0 deg\n");
     fflush(stdout);
 
     // 5. Start Loop (g_running must be set before the tick is registered)
