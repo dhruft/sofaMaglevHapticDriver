@@ -220,7 +220,7 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
    `ARCHITECTURE.md` §6 grinding post-mortem). The only *confirmed* metal
    contact was translational: pushing 0.2–0.3 mm through a weak default
    boundary wall to ~12.2 mm. The tilt-vs-radius coupled envelope (tilt
-   allowance 4° → 0° from 6 → 11.5 mm horizontal radius) remains in the
+   allowance 4° → 1.5° from 6 → 11.5 mm horizontal radius) remains in the
    driver as insurance — gap-clearance physics is real — but its original
    supporting observations are contaminated by chatter; a perimeter-mapping
    run with the quiet build will re-derive the true mechanical envelope.
@@ -234,7 +234,7 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
    virtual boundary onto the physical stator (~12.2 mm; measured r3=12.2–12.3
    while "parked") — grinding at launch, at rest, and on every press to the
    workspace edge. Configure `ML_GAINSET_TYPE_BOUNDARY` explicitly (driver:
-   p=16000, d=60 translational, radius pulled in to 11.5 mm — the wall force
+   p=16000, d=0 translational, radius pulled in to 11.5 mm — the wall force
    reaches the driver's 8 N cap exactly at the 12.0 mm kill radius, and the
    1 N bias parks the flotor at ~11.56 mm, off the metal). Safe with an
    always-on NORMAL servo inside the wall; boundary forces are additive.
@@ -246,6 +246,15 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
    zero-tilt wall keyed to 3D radius hammered torque into the resting flotor
    from the moment the scene opened (continuous horrible noise, untouched).
    Key guards to horizontal radius instead.
+8b. **Boundary damping terms chatter under a pressing hand.** The BOUNDARY
+   spring force is continuous across the crossing (grows from zero), but a
+   boundary d-term switches on discontinuously: hand tremor while pressing
+   the wall crosses in/out at audio rates and each crossing steps the
+   damping force (d=60 × tremor velocity = the measured edge-press
+   grinding; steady parking on the same wall is silent). Run the boundary
+   as a pure spring and let the always-on NORMAL servo damping cover both
+   sides; if landing bounce matters, use a software one-way damper in the
+   tick, never a boundary d-term.
 9. **Hard gain switches chatter audibly.** Discontinuously swapping an axis's
    NORMAL gains at a threshold (p=10 ↔ p=300 at a wall boundary) buzzes at
    1 kHz. Blend gains continuously over a small band (the driver ramps over

@@ -69,7 +69,14 @@ const double MAX_ROT_OFFSET = 0.0174533;  // rad (1.0 deg)
 // opened (hardware-verified: continuous horrible noise at launch, untouched).
 // Any guard here must leave the rest pose force-free.
 const double TILT_FREE_R = 0.006;    // m horizontal: full ROT_LIMIT_TILT inside
-const double TILT_ZERO_R = 0.0115;   // m horizontal: zero tilt here and beyond
+const double TILT_ZERO_R = 0.0115;   // m horizontal: taper endpoint (floored below)
+// Floor on the tapered allowance. The original taper went to literally ZERO
+// at the rim, so at rh~11.5 the wall engaged on sensor noise (measured:
+// allow=0.01 deg vs 0.4 deg of ordinary hand tilt -- 50 wall ticks in one
+// second, audible). Walls must never engage in normal handling: the stiff
+// 50/50/10 hold keeps hand tilt ~1 deg, so a 1.5 deg floor keeps the wall
+// clear of the hand everywhere while still shrinking rim tilt 4 -> 1.5 deg.
+const double TILT_MIN = 0.0262;      // rad (1.5 deg)
 
 // WORKSPACE KILL SWITCH -- device-preservation last resort. The BOUNDARY_R
 // (11.5mm) spring at p=16000 is the working defense; the physical stator sits
@@ -374,7 +381,7 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     if (rh > TILT_FREE_R) {
         double s = (rh - TILT_FREE_R) / (TILT_ZERO_R - TILT_FREE_R);
         if (s > 1.0) s = 1.0;
-        tiltAllow = ROT_LIMIT_TILT * (1.0 - s);
+        tiltAllow = TILT_MIN + (ROT_LIMIT_TILT - TILT_MIN) * (1.0 - s);
     }
     // Workspace kill switch (see KILL_RADIUS above): sustained breach of the
     // near-metal radius ends the session rather than grinding the stator.
@@ -509,13 +516,22 @@ int StartHaptics() {
     // pushing harder than 8 N reaches 12.0mm and the kill switch ends the
     // session before the wall would need to exceed the force cap (and before
     // the ~12.2mm stator). The 1 N mass bias parks the flotor at ~11.56mm.
-    // d=60 keeps the landing/park well damped (zeta ~0.4 with the servo's
-    // d=30). (Exonerated of the grinding by bisection Run B: the noise
-    // persisted on controller-default gains and was the hold/wall chatter.)
+    // BOUNDARY DAMPING IS ZERO -- deliberately. The spring term is continuous
+    // across the boundary (force grows from zero with penetration), but a
+    // boundary d-term switches on discontinuously at the crossing: hand
+    // tremor while pressing the wall crosses in/out at audio rates, and the
+    // d=60 force steps were the measured edge-press grinding (flight
+    // recorder: roughness spikes ON the wall at zero rendered force, tilt
+    // wall inactive; steady parking on the wall is silent). The always-on
+    // NORMAL servo d=30 provides continuous damping on BOTH sides of the
+    // wall. Cost: landing/park is underdamped (zeta ~0.15) -- expect a soft
+    // bounce or two on release, not noise. If that bounce ever matters, the
+    // fix is a software one-way damper in the tick (ramped, penetrating
+    // velocity only), NOT a boundary d-term.
     ml_gain_vec_t boundary_gains = {0};
     for (int i = 0; i < 3; i++) {
         boundary_gains.values[i].p = 16000;
-        boundary_gains.values[i].d = 60;
+        boundary_gains.values[i].d = 0;
     }
     ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_BOUNDARY, boundary_gains);
     ml_SetBoundaryRadius(device_hdl, BOUNDARY_R);

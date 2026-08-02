@@ -105,8 +105,9 @@ Every millisecond, on the RPC callback thread:
    `positionOffset` and `angleScale` are applied *inside* this call — the single
    place the device↔SOFA mapping lives (the offset used to be skipped here, a
    latent 1 kHz force error whenever `positionOffset ≠ 0`). Reciprocity too:
-   `f /= scale`, `τ /= angleScale`, so perceived stiffness is independent of
-   the motion-scaling factors. **Torques render via the desrot trick** (§6).
+   `f /= scale`; torques map through the scene-tunable `torqueScale` (sim
+   torques carry a sim-length dimension — dividing by `angleScale` was the
+   grinding-scale bug, see §6). **Torques render via the desrot trick** (§6).
 4. **Damping** — `f -= v · damping` (0.01 in the scene). Dissipates the energy
    the zero-order hold injects into stiff contact.
 5. **Clamp** — ±8 N per axis (`MAX_FORCE`).
@@ -194,7 +195,10 @@ flight recorder, and the fault handler prints the last pose.
 **Coupled pose envelope (tilt vs. horizontal radius).** The tick's software
 wall uses a **dynamic tilt limit**: full `ROT_LIMIT_TILT` (4°) inside
 `TILT_FREE_R` (6 mm), tapering linearly to **zero** at `TILT_ZERO_R`
-(11.5 mm) — at and past that radius the flotor is held level. Attitude
+(11.5 mm), floored at `TILT_MIN` (1.5°) — the original zero-at-rim taper
+engaged the wall on sensor noise (measured: allow=0.01° vs 0.4° of ordinary
+hand tilt, 50 wall ticks/s, audible); the stiff hold keeps hand tilt ~1°, so
+the 1.5° floor keeps the wall clear of the hand everywhere. Attitude
 yields, translation stays free. Yaw is exempt (twist doesn't tip the rim
 into the gap; 6.16° yaw is proven safe). Rationale: the flotor shell floats
 in a narrow stator air gap; translation consumes gap clearance and tilt tips
@@ -476,7 +480,7 @@ for deformables/grazing (where the proxy doesn't pin). Data: `lookAhead`,
 **Start** (`SOFAHapticDevice::init` → `StartHaptics`):
 connect → register button + fault callbacks (fail-fast: decoded fault → log
 dump → `exit(1)`) → `ml_Takeoff` (levitate to center) → **BOUNDARY gainset
-(p=16000, d=60 translational) + boundary radius 11.5 mm** (default gains let
+(p=16000, **d=0** translational) + boundary radius 11.5 mm** (default gains let
 the flotor push 0.2–0.3 mm through the virtual wall onto the ~12.2 mm
 stator; p=16000 reaches the 8 N force ceiling exactly at the 12.0 mm kill
 radius, and the parked flotor rests at ~11.56 mm) → gravity
@@ -508,9 +512,9 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Rendering stiffness | k=4000, d=30 (always on) | The PD spring that realizes the force — and the flotor's stability when released (§6 post-mortem) |
 | Attitude hold | 50/50/10, d=0.4 (bunny touch-mode, PRODUCTION) | Chatter prevention (hand torque stays ~1°, walls never engage — §6 grinding post-mortem), keeps LED spots on the lat cells, and REQUIRED for the mid-air park (zero rotational stiffness = flotor tips over and falls) |
 | Rotational travel guard | ±4° tilt, ±6° yaw, software-only | Per-tick wall: despos clamp + gains blended over 1° up to p=300 + 50 Hz `[rot]` trace. `ml_ConstrainAxis`/CONSTRAINED gainset deliberately disarmed (§6) |
-| Coupled pose envelope | tilt limit 4°→0° over **horizontal** radius 6→11.5 mm | Translation + tilt share the stator air gap — flotor held level at/past 11.5 mm sideways. Horizontal on purpose: the released flotor parks ~12 mm straight down, and the rest pose must stay force-free (§6) |
+| Coupled pose envelope | tilt limit 4°→1.5° over **horizontal** radius 6→11.5 mm | Translation + tilt share the stator air gap. Floored at 1.5° so the wall never engages on ordinary hand tilt (~1° under the stiff hold). Horizontal on purpose: the released flotor parks ~12 mm straight down, and the rest pose must stay force-free (§6) |
 | Fault policy | log dump + `exit(1)` | A faulted controller ignores all forces — never run a zombie session |
-| Boundary radius | 11.5 mm, BOUNDARY gainset p=16000/d=60 (production) | Stiff wall holds where defaults let the flotor push onto the ~12.2 mm stator (the one confirmed metal contact). 0.7 mm inside the metal; wall force hits the 8 N cap exactly at the 12.0 mm kill radius. Additive outside; always-on servo damps inside — no limit cycle |
+| Boundary radius | 11.5 mm, BOUNDARY gainset p=16000/**d=0** (production) | Stiff *pure-spring* wall: the spring is continuous across the crossing, a boundary d-term is not — d=60 force steps under hand tremor were the measured edge-press grinding. The always-on servo d=30 damps both sides; landing is underdamped (soft bounce on release, by design). 0.7 mm inside the metal; 8 N cap exactly at the 12.0 mm kill radius |
 | Gravity calibration check | \|x\|≤0.5, \|y\|≤1.3, z∈[4.4,5.4] N; 3 attempts, else abort | A skewed `FindGravity` (flotor disturbed mid-wiggle) once returned a phantom 1.2 N lateral push that dragged the parked flotor around the bowl |
 | Workspace kill switch | 3D radius > 12.0 mm for 10 ms → land + log dump + `exit(1)` | Last resort before the ~12.2 mm stator: better to end the session than grind the device. Fires exactly where the wall reaches the 8 N cap; park depth (~11.56 mm) far below the trigger |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |
