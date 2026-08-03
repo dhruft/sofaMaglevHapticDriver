@@ -99,7 +99,7 @@ std::atomic<double> g_velX(0), g_velY(0), g_velZ(0);
 
 // Commands
 std::atomic<double> g_scale(1.0);
-std::atomic<double> g_userDamping(0.01);
+std::atomic<double> g_userDamping(0.01); // DEPRECATED: tick no longer applies it (bunny-style damping; servo d-blend + one-way wall damper instead)
 
 // Device State
 ml_device_handle_t device_hdl;
@@ -278,14 +278,37 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
         );
     }
 
-    // 4. Apply Local Damping (Viscous Friction)
-    double damping_val = g_userDamping.load();
-
+    // 4. Software damping REMOVED (bunny-style free space). The old
+    // f -= v*damping term (0.01 N.s/m) was negligible next to the servo
+    // d-gain anyway; free-space viscosity is set by the servo damping below
+    // (now blended 12 -> 30 with contact force, bunny's free/touch split).
     double rawForceNorm = fx*fx + fy*fy + fz*fz;
 
-    fx -= (vx * damping_val);
-    fy -= (vy * damping_val);
-    fz -= (vz * damping_val);
+    // 4b. SOFTWARE ONE-WAY BOUNDARY DAMPER. The boundary gainset is a pure
+    // spring (its d-term chattered under hand tremor, see the grinding
+    // post-mortem); this replaces the dissipation SAFELY: damping force only
+    // beyond BOUNDARY_R, only against OUTWARD radial velocity, ramped in
+    // over WALL_DAMP_RAMP of penetration. Continuous in both penetration
+    // (force=0 at the surface) and velocity (force=0 at vrad=0) -- no cliff,
+    // cannot chatter. Zero effect in free space. This is what (a) damps the
+    // landing/park bounce (the d=12 free-space servo alone is zeta~0.05
+    // against the p=16000 wall) and (b) eats fast-jab energy so dynamic
+    // overshoot stops tripping the 12.0mm kill switch.
+    const double WALL_DAMP_C    = 60.0;    // N.s/m at full ramp (the old d=60, made one-way)
+    const double WALL_DAMP_RAMP = 0.0005;  // m of penetration to reach full strength
+    {
+        const double rNow = sqrt(raw_x*raw_x + raw_y*raw_y + raw_z*raw_z);
+        if (rNow > BOUNDARY_R && rNow > 1e-9) {
+            const double ux = raw_x/rNow, uy = raw_y/rNow, uz = raw_z/rNow;
+            const double vrad = vx*ux + vy*uy + vz*uz;   // + = moving outward
+            if (vrad > 0.0) {
+                double ramp = (rNow - BOUNDARY_R) / WALL_DAMP_RAMP;
+                if (ramp > 1.0) ramp = 1.0;
+                const double fd = -WALL_DAMP_C * ramp * vrad;
+                fx += fd*ux; fy += fd*uy; fz += fd*uz;
+            }
+        }
+    }
 
     double dampedForceNorm = fx*fx + fy*fy + fz*fz;
 
@@ -314,12 +337,27 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     // are the calibrated static torques balancing the CoM tipping moment.
     for (int i=0; i<6; i++) gains.values[i].ff = gravity.values[i];
 
-    // Axis Gains (always-on servo: the P-term tracking lag + d=30 also carry the
-    // 1 N mass bias and keep the flotor stable when released -- do NOT gate these
-    // to zero in free space: gravity ff is open-loop and cannot hold the flotor)
-    gains.values[0].p = k; gains.values[0].d = 30.0;
-    gains.values[1].p = k; gains.values[1].d = 30.0;
-    gains.values[2].p = k; gains.values[2].d = 30.0;
+    // Axis Gains -- always-on servo, bunny-style damping split. The P-term
+    // stays k=4000 ALWAYS (its tracking lag + the d-gain carry the 1 N mass
+    // bias and keep the flotor stable when released -- do NOT gate p to zero
+    // in free space: gravity ff is open-loop and cannot hold the flotor).
+    // Damping follows bunny's free/touch pattern (bunny.cpp:935 free d=12,
+    // touch-mode d=30) but blended CONTINUOUSLY with contact force instead
+    // of mode-switched (a d-step at contact make/break is a chatter cliff,
+    // field note 9): d = 12 in free space -> 30 by DAMP_BLEND_F of contact.
+    // Free-space drag drops from ~34 to ~16 N.s/m -- motion feels about half
+    // as viscous. The extra damping in contact still dissipates the
+    // zero-order-hold energy that stiff contact injects.
+    const double DAMP_FREE    = 12.0;  // N.s/m, bunny free-space value
+    const double DAMP_CONTACT = 30.0;  // N.s/m, bunny touch-mode value
+    const double DAMP_BLEND_F = 2.0;   // N of contact force for full contact damping
+    const double fmag = sqrt(fx*fx + fy*fy + fz*fz);
+    double dblend = fmag / DAMP_BLEND_F;
+    if (dblend > 1.0) dblend = 1.0;
+    const double dServo = DAMP_FREE + (DAMP_CONTACT - DAMP_FREE) * dblend;
+    gains.values[0].p = k; gains.values[0].d = dServo;
+    gains.values[1].p = k; gains.values[1].d = dServo;
+    gains.values[2].p = k; gains.values[2].d = dServo;
 
     // Offset position trick
     despos.values[0] = raw_x + (fx / k);
@@ -594,6 +632,8 @@ int StartHaptics() {
     // hardware) + coupled tilt envelope + fail-fast fault handler +
     // workspace kill switch.
     printf("[HapticDriver] holds 50/50/10 d=0.4 (production); TORQUE RENDERING ON (desrot trick, offset cap 1.0 deg, scene torqueScale); software walls only, ramp 1.0 deg\n");
+    printf("[HapticDriver] bunny-style damping: servo d=12 free -> 30 in contact (blend over 2 N); one-way wall damper c=60 beyond %.1fmm; software velocity damping removed\n",
+           BOUNDARY_R * 1000.0);
     fflush(stdout);
 
     // 5. Start Loop (g_running must be set before the tick is registered)
@@ -716,6 +756,9 @@ void GetButtonState(int* b1, int* b2) {
     *b2 = g_btn2.load();
 }
 
+// DEPRECATED: the tick no longer applies user damping (bunny-style damping:
+// servo d blends 12->30 with contact force; a software one-way damper covers
+// the boundary). Kept so existing scenes with a damping attribute still load.
 void SetDamping(double damping) {
     g_userDamping.store(damping);
 }

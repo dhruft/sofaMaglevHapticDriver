@@ -108,8 +108,15 @@ Every millisecond, on the RPC callback thread:
    `f /= scale`; torques map through the scene-tunable `torqueScale` (sim
    torques carry a sim-length dimension — dividing by `angleScale` was the
    grinding-scale bug, see §6). **Torques render via the desrot trick** (§6).
-4. **Damping** — `f -= v · damping` (0.01 in the scene). Dissipates the energy
-   the zero-order hold injects into stiff contact.
+4. **Damping (bunny-style)** — the old software `f -= v · damping` term is
+   removed. Dissipation now comes from (a) the servo d-gain blended
+   **12 (free) → 30 (contact)** with rendered force over 2 N — bunny's
+   free/touch split (bunny.cpp:935), made continuous instead of
+   mode-switched so there is no gain cliff — and (b) a **software one-way
+   boundary damper** (c=60, only beyond 11.5 mm, only against outward
+   velocity, ramped over 0.5 mm of penetration): continuous in penetration
+   and velocity, so it cannot chatter; it damps the landing and eats
+   fast-jab energy before the kill radius.
 5. **Clamp** — ±8 N per axis (`MAX_FORCE`).
 6. **Render via position servo** (§6) — send gains + desired position.
 7. **Log** — timestamped force norms appended to an in-memory buffer, dumped
@@ -507,9 +514,10 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | LCP solve timeout | 0.8 ms | Fit the mini-solve inside the 1 ms tick |
 | Velocity deadband | 10 µm | Kill differentiated sensor noise |
 | Velocity LPF | α = 0.1 | Smooth damping term (~10 ms lag) |
-| Viscous damping | `damping` (0.01) | Software term on top of the servo D-gain |
+| Damping (translation) | servo d = 12 free → 30 contact (blend over 2 N of force) | Bunny's free/touch split, continuous — free space ~half as viscous (~16 vs ~34 N·s/m drag); contact still dissipates zero-order-hold energy. Old software `damping` term removed (deprecated, inert) |
+| One-way wall damper | c=60 N·s/m beyond 11.5 mm, outward velocity only, 0.5 mm ramp | Replaces the chatter-prone boundary d-term safely: continuous in penetration and velocity. Damps landing/park bounce; absorbs fast-jab energy before the 12.0 mm kill radius |
 | Force clamp | ±8 N/axis | Hardware safety; caps despos offset at 2 mm |
-| Rendering stiffness | k=4000, d=30 (always on) | The PD spring that realizes the force — and the flotor's stability when released (§6 post-mortem) |
+| Rendering stiffness | k=4000 (always on) | The PD spring that realizes the force — and, with the d-gain, the flotor's stability when released (§6 post-mortem; p is never gated to zero) |
 | Attitude hold | 50/50/10, d=0.4 (bunny touch-mode, PRODUCTION) | Chatter prevention (hand torque stays ~1°, walls never engage — §6 grinding post-mortem), keeps LED spots on the lat cells, and REQUIRED for the mid-air park (zero rotational stiffness = flotor tips over and falls) |
 | Rotational travel guard | ±4° tilt, ±6° yaw, software-only | Per-tick wall: despos clamp + gains blended over 1° up to p=300 + 50 Hz `[rot]` trace. `ml_ConstrainAxis`/CONSTRAINED gainset deliberately disarmed (§6) |
 | Coupled pose envelope | tilt limit 4°→1.5° over **horizontal** radius 6→11.5 mm | Translation + tilt share the stator air gap. Floored at 1.5° so the wall never engages on ordinary hand tilt (~1° under the stiff hold). Horizontal on purpose: the released flotor parks ~12 mm straight down, and the rest pose must stay force-free (§6) |
