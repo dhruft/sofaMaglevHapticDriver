@@ -52,48 +52,34 @@ const double ROT_WALL_RAMP = 0.0174533;   // rad (1.0 deg)
 // against the 4 deg travel limit.
 const double MAX_ROT_OFFSET = 0.0174533;  // rad (1.0 deg)
 
-// Coupled pose envelope: translation and tilt consume the SAME stator air-gap
-// clearance, so the tilt allowance must shrink as the flotor moves sideways
-// toward the rim -- hardware testing showed the flotor grinds the stator when
-// tilted near the workspace edge even though position and tilt are each
-// within their per-axis limits. Per-tick in tick_callback the tilt-axis wall
-// limit tapers linearly from ROT_LIMIT_TILT (inside TILT_FREE_R) down to ZERO
-// at TILT_ZERO_R; at and past that radius the flotor is held level. Yaw
-// (axis 5) is exempt: spinning about vertical does not tip the rim into the
-// gap.
-// The radius is HORIZONTAL (sqrt(x^2+y^2)), deliberately NOT 3D: in free
-// space nothing anchors the flotor's position (the servo only tracks) and the
-// 1 N mass bias sinks it to the BOTTOM of the workspace whenever the handle
-// is released -- ~12mm straight down is the flotor's normal parked pose. A 3D
-// radius put that rest pose past TILT_ZERO_R, so the zero-tilt wall hammered
-// torque into a flotor physically resting on the stator the moment the scene
-// opened (hardware-verified: continuous horrible noise at launch, untouched).
-// Any guard here must leave the rest pose force-free.
-const double TILT_FREE_R = 0.006;    // m horizontal: full ROT_LIMIT_TILT inside
-const double TILT_ZERO_R = 0.0115;   // m horizontal: taper endpoint (floored below)
-// Floor on the tapered allowance. The original taper went to literally ZERO
-// at the rim, so at rh~11.5 the wall engaged on sensor noise (measured:
-// allow=0.01 deg vs 0.4 deg of ordinary hand tilt -- 50 wall ticks in one
-// second, audible). Walls must never engage in normal handling: the stiff
-// 50/50/10 hold keeps hand tilt ~1 deg, so a 1.5 deg floor keeps the wall
-// clear of the hand everywhere while still shrinking rim tilt 4 -> 1.5 deg.
-const double TILT_MIN = 0.0262;      // rad (1.5 deg)
+// The coupled tilt-vs-radius envelope is RETIRED. Its taper (4 deg at
+// center shrinking toward the rim) was built on chatter-contaminated
+// evidence, and its rim floor fought DELIBERATE rotation -- flight recorder:
+// rotating at a barrier engaged the emergency wall (tilt 2.35 deg vs 1.5 deg
+// allowance) at 12x baseline roughness = the rotate-into-wall buzz, while
+// plain presses were clean. Rotation is a first-class input; limits are now
+// FLAT: +-4 deg tilt / +-6 deg yaw everywhere. If the perimeter-mapping run
+// ever shows real tilt+radius contact in the recorder, reintroduce a
+// data-driven envelope -- never a guessed one.
 
-// WORKSPACE KILL SWITCH -- device-preservation last resort. The BOUNDARY_R
-// (11.5mm) spring at p=16000 is the working defense; the physical stator sits
-// at ~12.2mm. Reaching KILL_RADIUS (12.0mm, 3D) means the full 8 N (MAX_FORCE,
-// the wall's ceiling by construction) has been pressed through the spring and
-// the metal is 0.2mm away. Rather than let that continue, the driver treats
-// it like a controller fault: dump the log and _exit(1). KILL_TICKS of
-// persistence filters sensor blips and the damped landing overshoot at
-// launch; the parked-on-boundary depth under the 1 N bias is ~11.56mm, far
-// below the trigger.
-const double KILL_RADIUS = 0.0120;   // m, 3D -- past this the stator is imminent
-// 25 ms of persistence: with real wall damping (servo d ramps to 60 on the
-// wall + the software damper) only a genuinely sustained shove holds the
-// flotor past 12.0mm this long -- jab transients get absorbed instead of
-// ending the session.
-const int    KILL_TICKS  = 25;       // consecutive ms of breach before killing
+// WORKSPACE KILL SWITCH -- device-preservation last resort, TWO TIERS.
+// The BOUNDARY_R (11.5mm) spring at p=16000 is the working defense; the
+// physical stator sits at ~12.2mm and STATIC contact there is benign (v1's
+// flotor rested on it for months; grinding requires MOTION). So:
+//  - Tier 1 (grind guard): deep (>KILL_RADIUS, where the wall has already
+//    given its full 8 N) AND sliding (tangential speed > KILL_TAN_V),
+//    sustained KILL_TICKS -- that is a grind in progress: dump + _exit(1).
+//  - Tier 2 (absolute): deeper than any benign rest (KILL2_RADIUS,
+//    observed static/jab max was 12.26mm) sustained KILL2_TICKS,
+//    regardless of motion.
+// A sustained static press (e.g. shoving straight down, where hand +
+// gravity + the 1 N bias align) now just compresses the wall, touches the
+// stator statically, and survives -- no more session deaths for pressing.
+const double KILL_RADIUS  = 0.0120;  // m, 3D: tier-1 depth (wall fully compressed)
+const int    KILL_TICKS   = 25;      // ms sustained for tier 1
+const double KILL_TAN_V   = 0.005;   // m/s tangential speed = "sliding"
+const double KILL2_RADIUS = 0.0123;  // m, 3D: tier-2 absolute depth
+const int    KILL2_TICKS  = 50;      // ms sustained for tier 2
 
 // --- SHARED MEMORY (Thread Safe) ---
 std::atomic<double> g_posX(0), g_posY(0), g_posZ(0);
@@ -445,47 +431,51 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     //       here unconditionally, so no code path can command past it), and
     //   (b) if the MEASURED rotation is beyond the limit, that axis switches to
     //       emergency pushback: stiff servo target pinned AT the limit. This
-    //       adds to the CONSTRAINED wall; total torque saturates at the coil
-    //       current limits, which is everything the hardware has.
-    // The tilt axes (3,4) use the DYNAMIC coupled-envelope limit tiltAllow:
-    // ROT_LIMIT_TILT (4 deg) inside TILT_FREE_R, tapering to ZERO at
-    // TILT_ZERO_R (11.5mm HORIZONTAL radius -- see the constants block for
-    // why vertical displacement must not count: the released flotor parks at
-    // the bottom). Yaw (5) keeps the static ROT_LIMIT_YAW. ml_ConstrainAxis
-    // stays at the static per-axis outer walls -- the controller cannot
-    // express the coupling, so this 1 kHz layer is the only place it can live.
+    //       total torque saturates at the coil current limits, which is
+    //       everything the hardware has.
+    // Limits are FLAT: +-ROT_LIMIT_TILT (4 deg) on axes 3/4, +-ROT_LIMIT_YAW
+    // (6 deg) on axis 5, everywhere in the workspace (the coupled taper is
+    // retired -- see the constants block). Enforcement is software-only
+    // (ml_ConstrainAxis disarmed since the grinding bisection).
     const double rh = sqrt(raw_x*raw_x + raw_y*raw_y);
-    double tiltAllow = ROT_LIMIT_TILT;
-    if (rh > TILT_FREE_R) {
-        double s = (rh - TILT_FREE_R) / (TILT_ZERO_R - TILT_FREE_R);
-        if (s > 1.0) s = 1.0;
-        tiltAllow = TILT_MIN + (ROT_LIMIT_TILT - TILT_MIN) * (1.0 - s);
-    }
-    // Workspace kill switch (see KILL_RADIUS above): sustained breach of the
-    // near-metal radius ends the session rather than grinding the stator.
+    // Tilt allowance is FLAT (taper retired, see constants block): rotation
+    // keeps its full range at every position, so deliberate rotation at a
+    // barrier stays well clear of the emergency wall.
+    const double tiltAllow = ROT_LIMIT_TILT;
+    // Workspace kill switch, TWO TIERS (see constants block): tier 1 =
+    // deep AND sliding (a grind in progress); tier 2 = absolute depth.
+    // Static presses -- even sustained, even touching the stator -- survive.
     const double r3 = sqrt(rh*rh + raw_z*raw_z);
-    static int breachTicks = 0;
-    if (r3 > KILL_RADIUS) {
-        if (++breachTicks >= KILL_TICKS) {
-            g_running = false;
-            printf("[HapticDriver] WORKSPACE LIMIT BREACH: |p|=%.2fmm > %.2fmm for %d ms at pos=(%+.1f %+.1f %+.1f)mm -- "
-                   "flotor pressed through the boundary spring to the stator. Landing and terminating to protect the device.\n",
-                   r3*1000.0, KILL_RADIUS*1000.0, KILL_TICKS,
-                   raw_x*1000.0, raw_y*1000.0, raw_z*1000.0);
-            DumpHapticLog();
-            fflush(stdout);
-            // Do NOT call ml_Land here: a blocking RPC from inside the
-            // library's own callback thread segfaults its non-reentrant RPC
-            // machinery (hardware-verified; same library where GetAxisModes
-            // segfaults). And _exit, not exit: exit() from this thread runs
-            // static destructors while SOFA/GL threads are live -- a
-            // teardown race that segfaulted AFTER the BREACH message on a
-            // fast bottom jab. The controller keeps levitating on its last
-            // gains; the flotor rests against the boundary spring.
-            _exit(1);
-        }
-    } else {
-        breachTicks = 0;
+    double vtan = 0.0;
+    if (r3 > 1e-9) {
+        const double ux = raw_x/r3, uy = raw_y/r3, uz = raw_z/r3;
+        const double vr = vx*ux + vy*uy + vz*uz;
+        double vt2 = (vx*vx + vy*vy + vz*vz) - vr*vr;
+        vtan = (vt2 > 0.0) ? sqrt(vt2) : 0.0;
+    }
+    static int grindTicks = 0, deepTicks = 0;
+    if (r3 > KILL_RADIUS && vtan > KILL_TAN_V) grindTicks++; else grindTicks = 0;
+    if (r3 > KILL2_RADIUS)                     deepTicks++;  else deepTicks  = 0;
+    if (grindTicks >= KILL_TICKS || deepTicks >= KILL2_TICKS) {
+        g_running = false;
+        printf("[HapticDriver] WORKSPACE LIMIT BREACH (%s): |p|=%.2fmm vtan=%.1fmm/s at pos=(%+.1f %+.1f %+.1f)mm -- "
+               "%s. Terminating to protect the device.\n",
+               (grindTicks >= KILL_TICKS) ? "tier 1: grinding" : "tier 2: absolute depth",
+               r3*1000.0, vtan*1000.0,
+               raw_x*1000.0, raw_y*1000.0, raw_z*1000.0,
+               (grindTicks >= KILL_TICKS) ? "sliding while pressed through the boundary spring onto the stator"
+                                          : "pressed deeper than any benign rest pose");
+        DumpHapticLog();
+        fflush(stdout);
+        // Do NOT call ml_Land here: a blocking RPC from inside the
+        // library's own callback thread segfaults its non-reentrant RPC
+        // machinery (hardware-verified; same library where GetAxisModes
+        // segfaults). And _exit, not exit: exit() from this thread runs
+        // static destructors while SOFA/GL threads are live -- a
+        // teardown race that segfaulted AFTER the BREACH message on a
+        // fast bottom jab. The controller keeps levitating on its last
+        // gains; the flotor rests against the boundary spring.
+        _exit(1);
     }
 
     bool coupledWallOn = false;
@@ -679,8 +669,8 @@ int StartHaptics() {
     // hardware) + coupled tilt envelope + fail-fast fault handler +
     // workspace kill switch.
     printf("[HapticDriver] holds 50/50/10 d=0.4 (production); TORQUE RENDERING ON (desrot trick, offset cap 1.0 deg, scene torqueScale); software walls only, ramp 1.0 deg\n");
-    printf("[HapticDriver] damping: servo d=12 free -> 30 contact (2 N blend) -> 60 in wall APPROACH BAND (%.1f..%.1fmm, both sides of the surface); bidirectional fast-velocity band damper c=60 cap 4 N; hardened _exit paths\n",
-           (BOUNDARY_R - 0.0003) * 1000.0, (BOUNDARY_R + 0.0001) * 1000.0);
+    printf("[HapticDriver] damping: servo d=12 free -> 30 contact (2 N blend) -> 60 in wall APPROACH BAND (%.1f..%.1fmm); FLAT rotation limits (+-4/6 deg, taper retired); 2-tier kill (grind=deep+sliding, absolute=%.1fmm)\n",
+           (BOUNDARY_R - 0.0003) * 1000.0, (BOUNDARY_R + 0.0001) * 1000.0, KILL2_RADIUS * 1000.0);
     fflush(stdout);
 
     // 5. Start Loop (g_running must be set before the tick is registered)

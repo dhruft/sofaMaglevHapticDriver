@@ -286,6 +286,12 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
     runs atexit handlers and static destructors while SOFA/GL threads are
     live → teardown race, segfault after the shutdown messages. Print,
     fflush, dump the log, then `_exit(1)`.
+14. **Grinding requires motion — kill on sliding, not on pressing.** Static
+    contact with the stator (~12.2 mm) is benign: v1's released flotor
+    rested there for months. A workspace kill switch keyed on depth alone
+    ends sessions for ergonomically easy sustained presses (straight down:
+    hand + gravity + bias aligned). Gate the grind tier on tangential
+    speed (deep AND sliding); keep a deeper absolute tier as the backstop.
 11. **A flotor parked mid-air (on a virtual wall) MUST keep an active
     rotational hold.** The rotational gravity ff entries balance the CoM
     tipping torque only at the calibration attitude — an unstable
