@@ -246,15 +246,20 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
    zero-tilt wall keyed to 3D radius hammered torque into the resting flotor
    from the moment the scene opened (continuous horrible noise, untouched).
    Key guards to horizontal radius instead.
-8b. **Boundary damping terms chatter under a pressing hand.** The BOUNDARY
-   spring force is continuous across the crossing (grows from zero), but a
-   boundary d-term switches on discontinuously: hand tremor while pressing
-   the wall crosses in/out at audio rates and each crossing steps the
-   damping force (d=60 × tremor velocity = the measured edge-press
-   grinding; steady parking on the same wall is silent). Run the boundary
-   as a pure spring and let the always-on NORMAL servo damping cover both
-   sides; if landing bounce matters, use a software one-way damper in the
-   tick, never a boundary d-term.
+8b. **Boundary damping terms chatter under a pressing hand — and the safe
+   replacement has two requirements.** The BOUNDARY spring force is
+   continuous across the crossing (grows from zero), but a boundary d-term
+   switches on discontinuously: hand tremor crosses in/out at audio rates,
+   stepping d=60 × tremor velocity = the measured edge-press grinding. Run
+   the boundary as a pure spring, and re-supply damping SAFELY:
+   (1) ramp the NORMAL-gainset d with penetration (controller-side = zero
+   phase lag; a pure spring wall with only free-space servo damping rings
+   at its ~30 Hz natural frequency — measured ±0.19 mm RMS, felt as
+   bounce+buzz); (2) any software damper must use a LOW-LAG velocity — the
+   α=0.1 haptics pipeline is ~60–85° late at 30 Hz, and a damper ~90° late
+   is a spring, past 90° an exciter. Bidirectional is fine once the force
+   ramps from zero at the surface; the sin was step-engagement, not
+   direction.
 9. **Hard gain switches chatter audibly.** Discontinuously swapping an axis's
    NORMAL gains at a threshold (p=10 ↔ p=300 at a wall boundary) buzzes at
    1 kHz. Blend gains continuously over a small band (the driver ramps over

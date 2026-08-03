@@ -88,7 +88,11 @@ const double TILT_MIN = 0.0262;      // rad (1.5 deg)
 // launch; the parked-on-boundary depth under the 1 N bias is ~11.56mm, far
 // below the trigger.
 const double KILL_RADIUS = 0.0120;   // m, 3D -- past this the stator is imminent
-const int    KILL_TICKS  = 10;       // consecutive ms of breach before killing
+// 25 ms of persistence: with real wall damping (servo d ramps to 60 on the
+// wall + the software damper) only a genuinely sustained shove holds the
+// flotor past 12.0mm this long -- jab transients get absorbed instead of
+// ending the session.
+const int    KILL_TICKS  = 25;       // consecutive ms of breach before killing
 
 // --- SHARED MEMORY (Thread Safe) ---
 std::atomic<double> g_posX(0), g_posY(0), g_posZ(0);
@@ -284,29 +288,44 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     // (now blended 12 -> 30 with contact force, bunny's free/touch split).
     double rawForceNorm = fx*fx + fy*fy + fz*fz;
 
-    // 4b. SOFTWARE ONE-WAY BOUNDARY DAMPER. The boundary gainset is a pure
-    // spring (its d-term chattered under hand tremor, see the grinding
-    // post-mortem); this replaces the dissipation SAFELY: damping force only
-    // beyond BOUNDARY_R, only against OUTWARD radial velocity, ramped in
-    // over WALL_DAMP_RAMP of penetration. Continuous in both penetration
-    // (force=0 at the surface) and velocity (force=0 at vrad=0) -- no cliff,
-    // cannot chatter. Zero effect in free space. This is what (a) damps the
-    // landing/park bounce (the d=12 free-space servo alone is zeta~0.05
-    // against the p=16000 wall) and (b) eats fast-jab energy so dynamic
-    // overshoot stops tripping the 12.0mm kill switch.
-    const double WALL_DAMP_C    = 60.0;    // N.s/m at full ramp (the old d=60, made one-way)
-    const double WALL_DAMP_RAMP = 0.0005;  // m of penetration to reach full strength
+    // Wrench-only force magnitude for the servo damping blend, captured
+    // BEFORE the wall damper adds its own force -- the blend must track sim
+    // contact, not our damper's output.
+    const double fWrench = sqrt(fx*fx + fy*fy + fz*fz);
+
+    // 4b. SOFTWARE BOUNDARY DAMPER -- bidirectional, penetration-ramped,
+    // LOW-LAG velocity. First version was one-way and used the heavy
+    // alpha=0.1 velocity pipeline; the flight recorder showed the wall
+    // ringing at ~30 Hz (+-0.19mm RMS = the bouncy/buzzy feel): at 30 Hz
+    // that filter is ~60-85 deg late (a damper in quadrature dissipates
+    // almost nothing), and the rebound half-cycle was not damped at all.
+    // Lessons applied:
+    //  - continuity comes from the PENETRATION ramp (force -> 0 at the
+    //    surface), so bidirectional is safe -- the old chatter was the
+    //    controller d-term's STEP engagement, not bidirectionality;
+    //  - the damper velocity must be fast: dedicated radial finite
+    //    difference with a light alpha=0.5 filter (pole ~110 Hz, ~15 deg
+    //    lag at 30 Hz), NOT the alpha=0.1 pipeline;
+    //  - force capped at WALL_DAMP_FMAX (feeds the despos offset).
+    // Zero effect in free space.
+    const double WALL_DAMP_C    = 60.0;    // N.s/m at full ramp
+    const double WALL_DAMP_RAMP = 0.0005;  // m of penetration to full strength
+    const double WALL_DAMP_FMAX = 4.0;     // N cap on the damper force
+    const double rNow = sqrt(raw_x*raw_x + raw_y*raw_y + raw_z*raw_z);
+    const double wallPen = (rNow > BOUNDARY_R) ? (rNow - BOUNDARY_R) : 0.0;
     {
-        const double rNow = sqrt(raw_x*raw_x + raw_y*raw_y + raw_z*raw_z);
-        if (rNow > BOUNDARY_R && rNow > 1e-9) {
+        static bool   radFirst = true;
+        static double lastRNow = 0.0, vradFast = 0.0;
+        const double vradRaw = radFirst ? 0.0 : (rNow - lastRNow) * 1000.0;
+        radFirst = false; lastRNow = rNow;
+        vradFast = 0.5 * vradRaw + 0.5 * vradFast;   // light LPF, low lag at 30 Hz
+
+        if (wallPen > 0.0 && rNow > 1e-9) {
             const double ux = raw_x/rNow, uy = raw_y/rNow, uz = raw_z/rNow;
-            const double vrad = vx*ux + vy*uy + vz*uz;   // + = moving outward
-            if (vrad > 0.0) {
-                double ramp = (rNow - BOUNDARY_R) / WALL_DAMP_RAMP;
-                if (ramp > 1.0) ramp = 1.0;
-                const double fd = -WALL_DAMP_C * ramp * vrad;
-                fx += fd*ux; fy += fd*uy; fz += fd*uz;
-            }
+            double ramp = wallPen / WALL_DAMP_RAMP;
+            if (ramp > 1.0) ramp = 1.0;
+            const double fd = -Clamp(WALL_DAMP_C * ramp * vradFast, WALL_DAMP_FMAX);
+            fx += fd*ux; fy += fd*uy; fz += fd*uz;
         }
     }
 
@@ -341,20 +360,31 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     // stays k=4000 ALWAYS (its tracking lag + the d-gain carry the 1 N mass
     // bias and keep the flotor stable when released -- do NOT gate p to zero
     // in free space: gravity ff is open-loop and cannot hold the flotor).
-    // Damping follows bunny's free/touch pattern (bunny.cpp:935 free d=12,
-    // touch-mode d=30) but blended CONTINUOUSLY with contact force instead
-    // of mode-switched (a d-step at contact make/break is a chatter cliff,
-    // field note 9): d = 12 in free space -> 30 by DAMP_BLEND_F of contact.
-    // Free-space drag drops from ~34 to ~16 N.s/m -- motion feels about half
-    // as viscous. The extra damping in contact still dissipates the
-    // zero-order-hold energy that stiff contact injects.
-    const double DAMP_FREE    = 12.0;  // N.s/m, bunny free-space value
-    const double DAMP_CONTACT = 30.0;  // N.s/m, bunny touch-mode value
-    const double DAMP_BLEND_F = 2.0;   // N of contact force for full contact damping
-    const double fmag = sqrt(fx*fx + fy*fy + fz*fz);
-    double dblend = fmag / DAMP_BLEND_F;
-    if (dblend > 1.0) dblend = 1.0;
-    const double dServo = DAMP_FREE + (DAMP_CONTACT - DAMP_FREE) * dblend;
+    // Damping is blended CONTINUOUSLY from two signals (never mode-switched
+    // -- a d-step is a chatter cliff, field note 9):
+    //  - CONTACT: d 12 -> 30 with wrench force over DAMP_BLEND_F (bunny's
+    //    free d=12 / touch d=30 split, bunny.cpp:935), dissipates the
+    //    zero-order-hold energy of stiff contact;
+    //  - WALL: d 12 -> 60 with boundary penetration over WALL_D_RAMP. This
+    //    is the CRITICAL wall damping: it runs controller-side against the
+    //    controller's own velocity -- ZERO phase lag at the wall's ~30 Hz
+    //    natural frequency, which no software damper over RPC can match.
+    //    (The wall spring force never appears in the wrench, so without
+    //    this term the servo sat at free-space d=12 while parked on a
+    //    20000 N/m spring: zeta 0.07, the measured 30 Hz ring.)
+    // Free space keeps d=12 (~16 N.s/m total drag, the feel win).
+    const double DAMP_FREE    = 12.0;   // N.s/m, bunny free-space value
+    const double DAMP_CONTACT = 30.0;   // N.s/m, bunny touch-mode value
+    const double DAMP_BLEND_F = 2.0;    // N of wrench force for full contact damping
+    const double DAMP_WALL    = 60.0;   // N.s/m on the boundary wall (lag-free)
+    const double WALL_D_RAMP  = 0.0004; // m of penetration for full wall damping
+    double cBlend = fWrench / DAMP_BLEND_F;
+    if (cBlend > 1.0) cBlend = 1.0;
+    double wBlend = wallPen / WALL_D_RAMP;
+    if (wBlend > 1.0) wBlend = 1.0;
+    const double dContact = (DAMP_CONTACT - DAMP_FREE) * cBlend;
+    const double dWall    = (DAMP_WALL    - DAMP_FREE) * wBlend;
+    const double dServo   = DAMP_FREE + ((dContact > dWall) ? dContact : dWall);
     gains.values[0].p = k; gains.values[0].d = dServo;
     gains.values[1].p = k; gains.values[1].d = dServo;
     gains.values[2].p = k; gains.values[2].d = dServo;
@@ -434,7 +464,12 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
                    raw_x*1000.0, raw_y*1000.0, raw_z*1000.0);
             DumpHapticLog();
             fflush(stdout);
-            ml_Land(dev);
+            // Do NOT call ml_Land here: a blocking RPC from inside the
+            // library's own callback thread segfaults its non-reentrant RPC
+            // machinery (hardware-verified; same library where GetAxisModes
+            // segfaults). The fault handler's dump+exit path has never
+            // crashed -- mirror it. The controller keeps levitating on its
+            // last gains; the flotor is resting against the boundary spring.
             exit(1);
         }
     } else {
@@ -632,7 +667,7 @@ int StartHaptics() {
     // hardware) + coupled tilt envelope + fail-fast fault handler +
     // workspace kill switch.
     printf("[HapticDriver] holds 50/50/10 d=0.4 (production); TORQUE RENDERING ON (desrot trick, offset cap 1.0 deg, scene torqueScale); software walls only, ramp 1.0 deg\n");
-    printf("[HapticDriver] bunny-style damping: servo d=12 free -> 30 in contact (blend over 2 N); one-way wall damper c=60 beyond %.1fmm; software velocity damping removed\n",
+    printf("[HapticDriver] damping: servo d=12 free -> 30 contact (2 N blend) -> 60 on wall (0.4mm pen ramp, lag-free); bidirectional fast-velocity wall damper c=60 cap 4 N beyond %.1fmm\n",
            BOUNDARY_R * 1000.0);
     fflush(stdout);
 
