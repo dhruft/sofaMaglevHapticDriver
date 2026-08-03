@@ -115,11 +115,16 @@ Every millisecond, on the RPC callback thread:
    wall term is the critical one and runs controller-side — zero phase lag
    at the wall's ~30 Hz natural frequency (the wall spring force never
    appears in the wrench, so without it the servo sat at free-space d=12 on
-   a 20000 N/m spring: ζ=0.07, a measured 30 Hz ring). A **bidirectional
-   software wall damper** (c=60, capped 4 N, penetration-ramped over
-   0.5 mm) assists, fed by a dedicated fast radial velocity (α=0.5, ~15°
-   lag at 30 Hz) — the heavy α=0.1 pipeline is ~60–85° late at 30 Hz, which
-   turned the first (one-way) damper into a near-quadrature no-op.
+   a 20000 N/m spring: ζ=0.07, a measured 30 Hz ring). Both wall terms act
+   over an **approach band spanning the surface** (0.3 mm inside → 0.1 mm
+   outside): outside-only damping let *unpreloaded* walls bounce — gravity
+   + the 1 N bias preload only the bottom wall, so lateral/top presses
+   detached and re-impacted every ring cycle with the detached half-cycle
+   undamped (the measured lateral buzz and post-jab park ring). A
+   **bidirectional software band damper** (c=60, capped 4 N) assists, fed
+   by a dedicated fast radial velocity (α=0.5, ~15° lag at 30 Hz) — the
+   heavy α=0.1 pipeline is ~60–85° late at 30 Hz, which turned the first
+   (one-way) damper into a near-quadrature no-op.
 5. **Clamp** — ±8 N per axis (`MAX_FORCE`).
 6. **Render via position servo** (§6) — send gains + desired position.
 7. **Log** — timestamped force norms appended to an in-memory buffer, dumped
@@ -517,8 +522,8 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | LCP solve timeout | 0.8 ms | Fit the mini-solve inside the 1 ms tick |
 | Velocity deadband | 10 µm | Kill differentiated sensor noise |
 | Velocity LPF | α = 0.1 | Smooth damping term (~10 ms lag) |
-| Damping (translation) | servo d = 12 free → 30 contact (2 N blend) → 60 wall (0.4 mm pen ramp) | Continuous three-signal blend, never mode-switched. Free space ~16 N·s/m drag (the feel win); contact dissipates ZOH energy; the wall term is controller-side = lag-free at the wall's 30 Hz resonance |
-| Software wall damper | c=60 N·s/m beyond 11.5 mm, bidirectional, 0.5 mm pen ramp, 4 N cap, fast velocity (α=0.5) | Continuity from the penetration ramp; bidirectional is safe (the old chatter was step-engagement). Must use low-lag velocity: a damper ~90° late is a spring, past 90° an exciter |
+| Damping (translation) | servo d = 12 free → 30 contact (2 N blend) → 60 in the wall approach band (11.2→11.6 mm) | Continuous three-signal blend, never mode-switched. Free space ~16 N·s/m drag (the feel win); contact dissipates ZOH energy; the wall term is controller-side = lag-free at the wall's 30 Hz resonance, and spans BOTH sides of the surface so unpreloaded walls can't bounce |
+| Software band damper | c=60 N·s/m across the approach band, bidirectional, 4 N cap, fast velocity (α=0.5) | Continuity from the band ramp; bidirectional is safe (the old chatter was step-engagement). Must use low-lag velocity: a damper ~90° late is a spring, past 90° an exciter |
 | Force clamp | ±8 N/axis | Hardware safety; caps despos offset at 2 mm |
 | Rendering stiffness | k=4000 (always on) | The PD spring that realizes the force — and, with the d-gain, the flotor's stability when released (§6 post-mortem; p is never gated to zero) |
 | Attitude hold | 50/50/10, d=0.4 (bunny touch-mode, PRODUCTION) | Chatter prevention (hand torque stays ~1°, walls never engage — §6 grinding post-mortem), keeps LED spots on the lat cells, and REQUIRED for the mid-air park (zero rotational stiffness = flotor tips over and falls) |
@@ -527,7 +532,7 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Fault policy | log dump + `exit(1)` | A faulted controller ignores all forces — never run a zombie session |
 | Boundary radius | 11.5 mm, BOUNDARY gainset p=16000/**d=0** (production) | Stiff *pure-spring* wall: the spring is continuous across the crossing, a boundary d-term is not — d=60 force steps under hand tremor were the measured edge-press grinding. The always-on servo d=30 damps both sides; landing is underdamped (soft bounce on release, by design). 0.7 mm inside the metal; 8 N cap exactly at the 12.0 mm kill radius |
 | Gravity calibration check | \|x\|≤0.5, \|y\|≤1.3, z∈[4.4,5.4] N; 3 attempts, else abort | A skewed `FindGravity` (flotor disturbed mid-wiggle) once returned a phantom 1.2 N lateral push that dragged the parked flotor around the bowl |
-| Workspace kill switch | 3D radius > 12.0 mm for 25 ms → log dump + `exit(1)` (no ml_Land: blocking RPC from the callback thread segfaults the client library) | Last resort before the ~12.2 mm stator. Fires where the wall reaches the 8 N cap; 25 ms persistence so damped jab transients don't end sessions; park depth (~11.56 mm) far below the trigger |
+| Workspace kill switch | 3D radius > 12.0 mm for 25 ms → log dump + `_exit(1)` | Last resort before the ~12.2 mm stator. No ml_Land (blocking RPC from the callback thread segfaults the client library) and `_exit` not `exit` (atexit/static destructors from the callback thread race live SOFA/GL threads — the post-BREACH segfault). Fault handler exits the same way |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |
 | Triple buffer | `mCP[3]` | Lock-free-ish LCP handoff between threads |
 | 1 kHz flight recorder | `haptic_log.csv`: full pose, forces, radii, tilt allow, wall flag, **button marker** — last 100 s ring | The 50 Hz `[rot]` trace is blind above 25 Hz / under 20 ms. Noise-hunt protocol: **click a flotor button the instant you hear a bad sound**, exit, read the csv around the Btn≠0 rows |

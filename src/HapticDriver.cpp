@@ -9,6 +9,7 @@
 #include <chrono>
 #include <fstream>
 #include <thread>
+#include <unistd.h>   // _exit: crash-free termination from the RPC callback thread
 
 extern "C" {
 
@@ -83,7 +84,7 @@ const double TILT_MIN = 0.0262;      // rad (1.5 deg)
 // at ~12.2mm. Reaching KILL_RADIUS (12.0mm, 3D) means the full 8 N (MAX_FORCE,
 // the wall's ceiling by construction) has been pressed through the spring and
 // the metal is 0.2mm away. Rather than let that continue, the driver treats
-// it like a controller fault: land, dump the log, exit(1). KILL_TICKS of
+// it like a controller fault: dump the log and _exit(1). KILL_TICKS of
 // persistence filters sensor blips and the damped landing overshoot at
 // launch; the parked-on-boundary depth under the 1 N bias is ~11.56mm, far
 // below the trigger.
@@ -215,7 +216,12 @@ int fault_callback(ml_device_handle_t dev, ml_fault_t fault) {
     printf("[HapticDriver] terminating - restart runSofa and re-launch the scene\n");
     DumpHapticLog();
     fflush(stdout);
-    exit(1);
+    // _exit, not exit: exiting from the library's callback thread with
+    // exit() runs atexit handlers and static destructors while the SOFA/GL
+    // threads are still live -- a teardown race that can segfault AFTER the
+    // clean shutdown messages. Everything is already printed, flushed, and
+    // dumped; terminate immediately.
+    _exit(1);
 }
 
 int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
@@ -293,26 +299,31 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     // contact, not our damper's output.
     const double fWrench = sqrt(fx*fx + fy*fy + fz*fz);
 
-    // 4b. SOFTWARE BOUNDARY DAMPER -- bidirectional, penetration-ramped,
-    // LOW-LAG velocity. First version was one-way and used the heavy
-    // alpha=0.1 velocity pipeline; the flight recorder showed the wall
-    // ringing at ~30 Hz (+-0.19mm RMS = the bouncy/buzzy feel): at 30 Hz
-    // that filter is ~60-85 deg late (a damper in quadrature dissipates
-    // almost nothing), and the rebound half-cycle was not damped at all.
-    // Lessons applied:
-    //  - continuity comes from the PENETRATION ramp (force -> 0 at the
-    //    surface), so bidirectional is safe -- the old chatter was the
-    //    controller d-term's STEP engagement, not bidirectionality;
-    //  - the damper velocity must be fast: dedicated radial finite
-    //    difference with a light alpha=0.5 filter (pole ~110 Hz, ~15 deg
-    //    lag at 30 Hz), NOT the alpha=0.1 pipeline;
-    //  - force capped at WALL_DAMP_FMAX (feeds the despos offset).
-    // Zero effect in free space.
-    const double WALL_DAMP_C    = 60.0;    // N.s/m at full ramp
-    const double WALL_DAMP_RAMP = 0.0005;  // m of penetration to full strength
+    // 4b. SOFTWARE BOUNDARY DAMPER -- bidirectional, low-lag velocity,
+    // ramped over an APPROACH BAND that starts INSIDE the wall. Two field
+    // lessons baked in:
+    //  - the damper velocity must be fast (dedicated radial finite
+    //    difference, light alpha=0.5 filter: ~15 deg lag at the wall's
+    //    30 Hz resonance; the alpha=0.1 pipeline is 60-85 deg late -- a
+    //    damper in quadrature dissipates almost nothing);
+    //  - the damping must exist on BOTH SIDES of the wall surface. With
+    //    outside-only damping, walls without preload (lateral/top -- the
+    //    gravity+1N bias only preloads the BOTTOM wall) let the flotor
+    //    detach and re-impact every ring cycle, with the detached
+    //    half-cycle flying undamped: a self-sustaining bounce, measured as
+    //    the lateral-wall buzz and the post-jab park ring. The band
+    //    [BOUNDARY_R - WALL_BAND_IN, BOUNDARY_R + WALL_BAND_OUT] damps the
+    //    detached half-cycle too. Continuous everywhere; free space beyond
+    //    0.3mm of the wall is untouched.
+    // Force capped at WALL_DAMP_FMAX (feeds the despos offset).
+    const double WALL_DAMP_C    = 60.0;    // N.s/m at full band strength
+    const double WALL_BAND_IN   = 0.0003;  // m the band reaches INSIDE the wall
+    const double WALL_BAND_OUT  = 0.0001;  // m outside the wall to full strength
     const double WALL_DAMP_FMAX = 4.0;     // N cap on the damper force
     const double rNow = sqrt(raw_x*raw_x + raw_y*raw_y + raw_z*raw_z);
-    const double wallPen = (rNow > BOUNDARY_R) ? (rNow - BOUNDARY_R) : 0.0;
+    double wallBand = (rNow - (BOUNDARY_R - WALL_BAND_IN)) / (WALL_BAND_IN + WALL_BAND_OUT);
+    if (wallBand < 0.0) wallBand = 0.0;
+    if (wallBand > 1.0) wallBand = 1.0;
     {
         static bool   radFirst = true;
         static double lastRNow = 0.0, vradFast = 0.0;
@@ -320,11 +331,9 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
         radFirst = false; lastRNow = rNow;
         vradFast = 0.5 * vradRaw + 0.5 * vradFast;   // light LPF, low lag at 30 Hz
 
-        if (wallPen > 0.0 && rNow > 1e-9) {
+        if (wallBand > 0.0 && rNow > 1e-9) {
             const double ux = raw_x/rNow, uy = raw_y/rNow, uz = raw_z/rNow;
-            double ramp = wallPen / WALL_DAMP_RAMP;
-            if (ramp > 1.0) ramp = 1.0;
-            const double fd = -Clamp(WALL_DAMP_C * ramp * vradFast, WALL_DAMP_FMAX);
+            const double fd = -Clamp(WALL_DAMP_C * wallBand * vradFast, WALL_DAMP_FMAX);
             fx += fd*ux; fy += fd*uy; fz += fd*uz;
         }
     }
@@ -365,25 +374,26 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     //  - CONTACT: d 12 -> 30 with wrench force over DAMP_BLEND_F (bunny's
     //    free d=12 / touch d=30 split, bunny.cpp:935), dissipates the
     //    zero-order-hold energy of stiff contact;
-    //  - WALL: d 12 -> 60 with boundary penetration over WALL_D_RAMP. This
-    //    is the CRITICAL wall damping: it runs controller-side against the
-    //    controller's own velocity -- ZERO phase lag at the wall's ~30 Hz
-    //    natural frequency, which no software damper over RPC can match.
-    //    (The wall spring force never appears in the wrench, so without
-    //    this term the servo sat at free-space d=12 while parked on a
-    //    20000 N/m spring: zeta 0.07, the measured 30 Hz ring.)
-    // Free space keeps d=12 (~16 N.s/m total drag, the feel win).
+    //  - WALL: d 12 -> 60 across the approach BAND (wallBand above --
+    //    starts 0.3mm INSIDE the wall so the detached half-cycle of any
+    //    ring is damped too; outside-only damping let unpreloaded walls
+    //    bounce). This is the CRITICAL wall damping: it runs
+    //    controller-side against the controller's own velocity -- ZERO
+    //    phase lag at the wall's ~30 Hz natural frequency, which no
+    //    software damper over RPC can match. (The wall spring force never
+    //    appears in the wrench, so without this term the servo sat at
+    //    free-space d=12 while parked on a 20000 N/m spring: zeta 0.07,
+    //    the measured 30 Hz ring.)
+    // Free space (>0.3mm from the wall) keeps d=12 (~16 N.s/m total drag,
+    // the feel win).
     const double DAMP_FREE    = 12.0;   // N.s/m, bunny free-space value
     const double DAMP_CONTACT = 30.0;   // N.s/m, bunny touch-mode value
     const double DAMP_BLEND_F = 2.0;    // N of wrench force for full contact damping
-    const double DAMP_WALL    = 60.0;   // N.s/m on the boundary wall (lag-free)
-    const double WALL_D_RAMP  = 0.0004; // m of penetration for full wall damping
+    const double DAMP_WALL    = 60.0;   // N.s/m at the boundary wall (lag-free)
     double cBlend = fWrench / DAMP_BLEND_F;
     if (cBlend > 1.0) cBlend = 1.0;
-    double wBlend = wallPen / WALL_D_RAMP;
-    if (wBlend > 1.0) wBlend = 1.0;
     const double dContact = (DAMP_CONTACT - DAMP_FREE) * cBlend;
-    const double dWall    = (DAMP_WALL    - DAMP_FREE) * wBlend;
+    const double dWall    = (DAMP_WALL    - DAMP_FREE) * wallBand;
     const double dServo   = DAMP_FREE + ((dContact > dWall) ? dContact : dWall);
     gains.values[0].p = k; gains.values[0].d = dServo;
     gains.values[1].p = k; gains.values[1].d = dServo;
@@ -467,10 +477,12 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
             // Do NOT call ml_Land here: a blocking RPC from inside the
             // library's own callback thread segfaults its non-reentrant RPC
             // machinery (hardware-verified; same library where GetAxisModes
-            // segfaults). The fault handler's dump+exit path has never
-            // crashed -- mirror it. The controller keeps levitating on its
-            // last gains; the flotor is resting against the boundary spring.
-            exit(1);
+            // segfaults). And _exit, not exit: exit() from this thread runs
+            // static destructors while SOFA/GL threads are live -- a
+            // teardown race that segfaulted AFTER the BREACH message on a
+            // fast bottom jab. The controller keeps levitating on its last
+            // gains; the flotor rests against the boundary spring.
+            _exit(1);
         }
     } else {
         breachTicks = 0;
@@ -667,8 +679,8 @@ int StartHaptics() {
     // hardware) + coupled tilt envelope + fail-fast fault handler +
     // workspace kill switch.
     printf("[HapticDriver] holds 50/50/10 d=0.4 (production); TORQUE RENDERING ON (desrot trick, offset cap 1.0 deg, scene torqueScale); software walls only, ramp 1.0 deg\n");
-    printf("[HapticDriver] damping: servo d=12 free -> 30 contact (2 N blend) -> 60 on wall (0.4mm pen ramp, lag-free); bidirectional fast-velocity wall damper c=60 cap 4 N beyond %.1fmm\n",
-           BOUNDARY_R * 1000.0);
+    printf("[HapticDriver] damping: servo d=12 free -> 30 contact (2 N blend) -> 60 in wall APPROACH BAND (%.1f..%.1fmm, both sides of the surface); bidirectional fast-velocity band damper c=60 cap 4 N; hardened _exit paths\n",
+           (BOUNDARY_R - 0.0003) * 1000.0, (BOUNDARY_R + 0.0001) * 1000.0);
     fflush(stdout);
 
     // 5. Start Loop (g_running must be set before the tick is registered)

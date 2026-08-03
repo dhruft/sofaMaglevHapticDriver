@@ -259,7 +259,13 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
    α=0.1 haptics pipeline is ~60–85° late at 30 Hz, and a damper ~90° late
    is a spring, past 90° an exciter. Bidirectional is fine once the force
    ramps from zero at the surface; the sin was step-engagement, not
-   direction.
+   direction. THIRD lesson (the preload asymmetry): damping only OUTSIDE
+   the wall is not enough — walls the gravity/bias preload does NOT press
+   the flotor into (lateral/top; only the bottom wall is preloaded) let it
+   detach and re-impact every ring cycle, the detached half-cycle flying
+   undamped: a self-sustaining bounce (measured: lateral buzz, 31 Hz park
+   ring). Damp a BAND spanning the surface (~0.3 mm inside to ~0.1 mm
+   outside), not just the outside.
 9. **Hard gain switches chatter audibly.** Discontinuously swapping an axis's
    NORMAL gains at a threshold (p=10 ↔ p=300 at a wall boundary) buzzes at
    1 kHz. Blend gains continuously over a small band (the driver ramps over
@@ -273,6 +279,13 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
     validates against the envelope, retries up to 3×, and aborts launch
     rather than run on a bad calibration. Keep hands off the handle during
     startup.
+13. **Terminating from the RPC callback thread requires `_exit`.** Two
+    hardware-verified crash modes when ending the process from inside the
+    tick/fault callback: (a) any blocking RPC (e.g. `ml_Land`) reenters the
+    client library's non-reentrant machinery → segfault; (b) plain `exit()`
+    runs atexit handlers and static destructors while SOFA/GL threads are
+    live → teardown race, segfault after the shutdown messages. Print,
+    fflush, dump the log, then `_exit(1)`.
 11. **A flotor parked mid-air (on a virtual wall) MUST keep an active
     rotational hold.** The rotational gravity ff entries balance the CoM
     tipping torque only at the calibration attitude — an unstable
