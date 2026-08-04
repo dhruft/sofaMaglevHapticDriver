@@ -268,18 +268,17 @@ session-max event 0.54 N·m, inside the clamp ceiling. **Standing rule bought
 here: bring up any new feedback path LOG-ONLY first** — verify magnitudes
 and smoothness in the `TqX/Y/Z` CSV columns before rendering.
 
-**Fault policy: fail fast.** On any controller fault the driver stops the tick,
-prints the decoded fault, dumps `haptic_log.csv`, and `exit(1)`s — a faulted
-controller ignores all force commands, so continuing would only run a zombie
-session (this is also bunny's policy for fatal device errors). The same policy
-guards the workspace itself: if the flotor's 3D radius exceeds `KILL_RADIUS`
-(12.0 mm) for `KILL_TICKS` (10 ms) — only possible by pressing the full 8 N
-(the wall's force ceiling by construction) through the boundary spring, with
-the stator 0.2 mm away — the driver prints the breach pose, dumps the log,
-lands the flotor, and exits rather than let it grind on the metal. The
-persistence window filters sensor blips and the damped landing overshoot;
-the parked-on-boundary depth (~10.1 mm under the 1 N bias) sits far below
-the threshold.
+**Fault policy: fail fast.** On any controller fault the driver stops the
+tick, prints the decoded fault, dumps `haptic_log.csv`, and `_exit(1)`s — a
+faulted controller ignores all force commands, so continuing would only run
+a zombie session (also bunny's policy). `_exit`, never `exit`, and never a
+blocking RPC, from the callback thread (field notes 13). The same policy
+guards the workspace via the **two-tier kill switch**: tier 1 (grinding) =
+3D radius > 12.0 mm for 25 ms **while sliding** (tangential speed
+> 5 mm/s); tier 2 (absolute) = > 12.3 mm for 50 ms regardless of motion.
+Static presses — even touching the ~12.2 mm stator, v1's rest pose for
+months — survive; the parked depth (~10.1 mm) sits far below either
+threshold.
 
 ### Post-mortem: the grinding noise (chatter, not metal)
 
