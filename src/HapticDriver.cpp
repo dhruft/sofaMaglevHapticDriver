@@ -23,7 +23,14 @@ const double DEVICE_RADIUS = 0.012;  // 12mm physical workspace (stator at ~12.2
 // units). (The 6mm diagnostic sphere used during the grinding bisection is
 // retired -- the noise was the hold/wall chatter, not this wall; see the
 // ARCHITECTURE.md grinding post-mortem.)
-const double BOUNDARY_R = 0.0115;
+// DIAGNOSTIC RUN S1: 9mm wall to test the coupled-loop-instability theory
+// (rotate-at-wall buzz = translational wall loop x attitude-hold loop
+// cross-coupling through the maglev's center-calibrated actuation matrix,
+// which degrades toward the rim; bunny's +-5mm cube never leaves the good
+// region). Prediction: rotate-and-hold at a 9mm wall is quiet or far
+// better. PRODUCTION VALUE: 0.0115 -- restore after the stability boundary
+// is mapped (kill tiers untouched: a 9mm wall cannot be pushed to 12mm).
+const double BOUNDARY_R = 0.009;
 const double MAX_FORCE = 8.0;       // Safety clamp (Newtons)
 const double STIFFNESS_MAX = 4000.0; // Max stiffness for force rendering
 
@@ -110,7 +117,11 @@ struct HapticLogEntry {
     double fx, fy, fz;                // clamped rendered force (N)
     double tqx, tqy, tqz;             // wrench torques from the sim (N.m)
     double r3, rh;                    // 3D / horizontal radius (m)
-    double tiltAllow;                 // coupled-envelope tilt limit (rad)
+    double tiltAllow;                 // tilt limit (rad; flat since taper retired)
+    double dServo;                    // blended servo damping applied (N.s/m)
+    double wallBand;                  // wall approach-band position 0..1
+    double desR3, desR4, desR5;       // commanded rot targets (rad, post-clamp)
+    double pRotT, pRotY;              // applied rot P gains: tilt(axis3), yaw(axis5)
     unsigned char wall;               // tilt wall engaged this tick
     unsigned char btn;                // button state: the "I heard it" marker
     double rawForceNorm;              // legacy force norms (squared)
@@ -139,7 +150,7 @@ static void DumpHapticLog() {
     // Using a hardcoded path for SSH reliability
     std::ofstream outFile("haptic_log.csv");
     if (outFile.is_open()) {
-        outFile << "Time,Xmm,Ymm,Zmm,RXdeg,RYdeg,RZdeg,Fx,Fy,Fz,TqX,TqY,TqZ,R3mm,RHmm,AllowDeg,Wall,Btn,ForceNorm,dampedForceNorm,clampedForceNorm\n";
+        outFile << "Time,Xmm,Ymm,Zmm,RXdeg,RYdeg,RZdeg,Fx,Fy,Fz,TqX,TqY,TqZ,R3mm,RHmm,AllowDeg,DServo,WallBand,DesRXdeg,DesRYdeg,DesRZdeg,PRotT,PRotY,Wall,Btn,ForceNorm,dampedForceNorm,clampedForceNorm\n";
         // Chronological order: if the ring wrapped, the oldest entry is at
         // g_logWrite; otherwise the buffer is already in order from 0.
         const size_t n = g_logBuffer.size();
@@ -153,6 +164,9 @@ static void DumpHapticLog() {
                     << e.tqx << "," << e.tqy << "," << e.tqz << ","
                     << e.r3*1000.0 << "," << e.rh*1000.0 << ","
                     << e.tiltAllow*RAD2DEG << ","
+                    << e.dServo << "," << e.wallBand << ","
+                    << e.desR3*RAD2DEG << "," << e.desR4*RAD2DEG << "," << e.desR5*RAD2DEG << ","
+                    << e.pRotT << "," << e.pRotY << ","
                     << (int)e.wall << "," << (int)e.btn << ","
                     << e.rawForceNorm << ","  << e.dampedForceNorm << "," << e.clampedForceNorm << "\n";
         }
@@ -527,6 +541,10 @@ int tick_callback(ml_device_handle_t dev, ml_position_t* pos_ptr) {
     entry.tqx = tx; entry.tqy = ty; entry.tqz = tz;
     entry.r3 = r3; entry.rh = rh;
     entry.tiltAllow = tiltAllow;
+    entry.dServo = dServo;
+    entry.wallBand = wallBand;
+    entry.desR3 = despos.values[3]; entry.desR4 = despos.values[4]; entry.desR5 = despos.values[5];
+    entry.pRotT = gains.values[3].p; entry.pRotY = gains.values[5].p;
     entry.wall = coupledWallOn ? 1 : 0;
     entry.btn = (unsigned char)((g_btn1.load() ? 1 : 0) | (g_btn2.load() ? 2 : 0));
     entry.rawForceNorm = rawForceNorm;
@@ -669,7 +687,7 @@ int StartHaptics() {
     // hardware) + coupled tilt envelope + fail-fast fault handler +
     // workspace kill switch.
     printf("[HapticDriver] holds 50/50/10 d=0.4 (production); TORQUE RENDERING ON (desrot trick, offset cap 1.0 deg, scene torqueScale); software walls only, ramp 1.0 deg\n");
-    printf("[HapticDriver] damping: servo d=12 free -> 30 contact (2 N blend) -> 60 in wall APPROACH BAND (%.1f..%.1fmm); FLAT rotation limits (+-4/6 deg, taper retired); 2-tier kill (grind=deep+sliding, absolute=%.1fmm)\n",
+    printf("[HapticDriver] DIAGNOSTIC S1: 9mm wall, coupled-loop stability probe; loop-state recorder columns; damping band %.1f..%.1fmm; FLAT rot limits; 2-tier kill (absolute=%.1fmm)\n",
            (BOUNDARY_R - 0.0003) * 1000.0, (BOUNDARY_R + 0.0001) * 1000.0, KILL2_RADIUS * 1000.0);
     fflush(stdout);
 
