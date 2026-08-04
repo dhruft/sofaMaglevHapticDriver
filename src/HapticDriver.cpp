@@ -23,14 +23,14 @@ const double DEVICE_RADIUS = 0.012;  // 12mm physical workspace (stator at ~12.2
 // units). (The 6mm diagnostic sphere used during the grinding bisection is
 // retired -- the noise was the hold/wall chatter, not this wall; see the
 // ARCHITECTURE.md grinding post-mortem.)
-// DIAGNOSTIC RUN S1: 9mm wall to test the coupled-loop-instability theory
-// (rotate-at-wall buzz = translational wall loop x attitude-hold loop
-// cross-coupling through the maglev's center-calibrated actuation matrix,
-// which degrades toward the rim; bunny's +-5mm cube never leaves the good
-// region). Prediction: rotate-and-hold at a 9mm wall is quiet or far
-// better. PRODUCTION VALUE: 0.0115 -- restore after the stability boundary
-// is mapped (kill tiers untouched: a 9mm wall cannot be pushed to 12mm).
-const double BOUNDARY_R = 0.009;
+// DIAGNOSTIC RUN S2: radius ladder, second rung. S1 confirmed the
+// coupled-loop conditioning theory: rotate-and-hold at the wall gave
+// posRough 0.032/rotRough 0.044 + audible buzz at 11.5mm but only
+// 0.007/0.011 and NO audible buzz at 9mm, at comparable hold torque --
+// stability is governed by radius, as center-calibrated actuation
+// decoupling predicts. This rung brackets the instability edge from the
+// other side. PRODUCTION VALUE pending the map (was 0.0115).
+const double BOUNDARY_R = 0.0105;
 const double MAX_FORCE = 8.0;       // Safety clamp (Newtons)
 const double STIFFNESS_MAX = 4000.0; // Max stiffness for force rendering
 
@@ -687,7 +687,7 @@ int StartHaptics() {
     // hardware) + coupled tilt envelope + fail-fast fault handler +
     // workspace kill switch.
     printf("[HapticDriver] holds 50/50/10 d=0.4 (production); TORQUE RENDERING ON (desrot trick, offset cap 1.0 deg, scene torqueScale); software walls only, ramp 1.0 deg\n");
-    printf("[HapticDriver] DIAGNOSTIC S1: 9mm wall, coupled-loop stability probe; loop-state recorder columns; damping band %.1f..%.1fmm; FLAT rot limits; 2-tier kill (absolute=%.1fmm)\n",
+    printf("[HapticDriver] DIAGNOSTIC S2: 10.5mm wall, coupled-loop stability probe; loop-state recorder columns; damping band %.1f..%.1fmm; FLAT rot limits; 2-tier kill (absolute=%.1fmm)\n",
            (BOUNDARY_R - 0.0003) * 1000.0, (BOUNDARY_R + 0.0001) * 1000.0, KILL2_RADIUS * 1000.0);
     fflush(stdout);
 
