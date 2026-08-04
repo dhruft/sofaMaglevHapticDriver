@@ -23,14 +23,17 @@ const double DEVICE_RADIUS = 0.012;  // 12mm physical workspace (stator at ~12.2
 // units). (The 6mm diagnostic sphere used during the grinding bisection is
 // retired -- the noise was the hold/wall chatter, not this wall; see the
 // ARCHITECTURE.md grinding post-mortem.)
-// DIAGNOSTIC RUN S2: radius ladder, second rung. S1 confirmed the
-// coupled-loop conditioning theory: rotate-and-hold at the wall gave
-// posRough 0.032/rotRough 0.044 + audible buzz at 11.5mm but only
-// 0.007/0.011 and NO audible buzz at 9mm, at comparable hold torque --
-// stability is governed by radius, as center-calibrated actuation
-// decoupling predicts. This rung brackets the instability edge from the
-// other side. PRODUCTION VALUE pending the map (was 0.0115).
-const double BOUNDARY_R = 0.0105;
+// S3 PRODUCTION CANDIDATE: wall at 10.0mm with the spring halved (p=8000,
+// set in StartHaptics). The stability ladder mapped the buzz to TOTAL COIL
+// DEMAND (wall force + hold torque) against a threshold that drops with
+// absolute radius (center-calibrated actuation decoupling): at 11.5mm,
+// 8 N + ~1 N.m tipped it; at 10.5mm it took a 10-14 N press-through (the
+// controller-side spring has no 8 N clamp -- only our wrench is clamped);
+// at 9mm it was never reached. 10.0mm + p=8000 lowers both the loop gain
+// and the peak coil force for the same hand effort. Kill tiers unchanged
+// (tier 1 deep+sliding, tier 2 absolute 12.3mm; the old 8N-at-12.0
+// invariant is superseded by the two-tier design).
+const double BOUNDARY_R = 0.010;
 const double MAX_FORCE = 8.0;       // Safety clamp (Newtons)
 const double STIFFNESS_MAX = 4000.0; // Max stiffness for force rendering
 
@@ -621,9 +624,15 @@ int StartHaptics() {
     // bounce or two on release, not noise. If that bounce ever matters, the
     // fix is a software one-way damper in the tick (ramped, penetrating
     // velocity only), NOT a boundary d-term.
+    // p=8000 (halved from 16000, S3): the stability ladder showed the
+    // rotate/press-at-wall oscillation follows total coil demand; halving
+    // the wall spring halves the stiff-loop gain AND the force a given
+    // penetration demands. Feel: 8 N at 1mm penetration (was 0.5mm) --
+    // slightly deeper cushion, still firm. d stays 0 (pure spring;
+    // damping lives in the approach band, see tick).
     ml_gain_vec_t boundary_gains = {0};
     for (int i = 0; i < 3; i++) {
-        boundary_gains.values[i].p = 16000;
+        boundary_gains.values[i].p = 8000;
         boundary_gains.values[i].d = 0;
     }
     ml_SetGainVecAxes(device_hdl, ML_GAINSET_TYPE_BOUNDARY, boundary_gains);
@@ -687,7 +696,7 @@ int StartHaptics() {
     // hardware) + coupled tilt envelope + fail-fast fault handler +
     // workspace kill switch.
     printf("[HapticDriver] holds 50/50/10 d=0.4 (production); TORQUE RENDERING ON (desrot trick, offset cap 1.0 deg, scene torqueScale); software walls only, ramp 1.0 deg\n");
-    printf("[HapticDriver] DIAGNOSTIC S2: 10.5mm wall, coupled-loop stability probe; loop-state recorder columns; damping band %.1f..%.1fmm; FLAT rot limits; 2-tier kill (absolute=%.1fmm)\n",
+    printf("[HapticDriver] S3 PRODUCTION CANDIDATE: 10.0mm wall p=8000, coupled-loop stability probe; loop-state recorder columns; damping band %.1f..%.1fmm; FLAT rot limits; 2-tier kill (absolute=%.1fmm)\n",
            (BOUNDARY_R - 0.0003) * 1000.0, (BOUNDARY_R + 0.0001) * 1000.0, KILL2_RADIUS * 1000.0);
     fflush(stdout);
 
