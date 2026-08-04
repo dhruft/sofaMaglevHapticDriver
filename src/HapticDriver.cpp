@@ -16,15 +16,8 @@ extern "C" {
 // --- CONSTANTS ---
 const char* HOST_NAME = "192.168.0.2";
 const double DEVICE_RADIUS = 0.012;  // 12mm physical workspace (stator at ~12.2)
-// Virtual boundary pulled 0.5mm inside the physical workspace: the boundary
-// spring (see StartHaptics) reaches the 8 N force ceiling exactly at the
-// 12.0mm kill radius, so no reachable pose ever needs the device to exceed
-// MAX_FORCE. The usable workspace is +-11.5mm (x750 scale: +-8.6 SOFA
-// units). (The 6mm diagnostic sphere used during the grinding bisection is
-// retired -- the noise was the hold/wall chatter, not this wall; see the
-// ARCHITECTURE.md grinding post-mortem.)
-// S3 PRODUCTION CANDIDATE: wall at 10.0mm with the spring halved (p=8000,
-// set in StartHaptics). The stability ladder mapped the buzz to TOTAL COIL
+// PRODUCTION (hardware-validated, no buzz at max effort): wall at 10.0mm
+// with the spring halved (p=8000, set in StartHaptics). The stability ladder mapped the buzz to TOTAL COIL
 // DEMAND (wall force + hold torque) against a threshold that drops with
 // absolute radius (center-calibrated actuation decoupling): at 11.5mm,
 // 8 N + ~1 N.m tipped it; at 10.5mm it took a 10-14 N press-through (the
@@ -73,7 +66,7 @@ const double MAX_ROT_OFFSET = 0.0174533;  // rad (1.0 deg)
 // data-driven envelope -- never a guessed one.
 
 // WORKSPACE KILL SWITCH -- device-preservation last resort, TWO TIERS.
-// The BOUNDARY_R (11.5mm) spring at p=16000 is the working defense; the
+// The BOUNDARY_R spring is the working defense; the
 // physical stator sits at ~12.2mm and STATIC contact there is benign (v1's
 // flotor rested on it for months; grinding requires MOTION). So:
 //  - Tier 1 (grind guard): deep (>KILL_RADIUS, where the wall has already
@@ -696,7 +689,7 @@ int StartHaptics() {
     // hardware) + coupled tilt envelope + fail-fast fault handler +
     // workspace kill switch.
     printf("[HapticDriver] holds 50/50/10 d=0.4 (production); TORQUE RENDERING ON (desrot trick, offset cap 1.0 deg, scene torqueScale); software walls only, ramp 1.0 deg\n");
-    printf("[HapticDriver] S3 PRODUCTION CANDIDATE: 10.0mm wall p=8000, coupled-loop stability probe; loop-state recorder columns; damping band %.1f..%.1fmm; FLAT rot limits; 2-tier kill (absolute=%.1fmm)\n",
+    printf("[HapticDriver] PRODUCTION: 10.0mm wall p=8000, coupled-loop stability probe; loop-state recorder columns; damping band %.1f..%.1fmm; FLAT rot limits; 2-tier kill (absolute=%.1fmm)\n",
            (BOUNDARY_R - 0.0003) * 1000.0, (BOUNDARY_R + 0.0001) * 1000.0, KILL2_RADIUS * 1000.0);
     fflush(stdout);
 
