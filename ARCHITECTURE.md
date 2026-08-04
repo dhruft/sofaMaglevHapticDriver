@@ -278,7 +278,7 @@ guards the workspace itself: if the flotor's 3D radius exceeds `KILL_RADIUS`
 the stator 0.2 mm away — the driver prints the breach pose, dumps the log,
 lands the flotor, and exits rather than let it grind on the metal. The
 persistence window filters sensor blips and the damped landing overshoot;
-the parked-on-boundary depth (~11.56 mm under the 1 N bias) sits far below
+the parked-on-boundary depth (~10.1 mm under the 1 N bias) sits far below
 the threshold.
 
 ### Post-mortem: the grinding noise (chatter, not metal)
@@ -322,6 +322,44 @@ Two rules this bought, at the price of two hardware falls (Run D):
 2. **Emergency walls are for emergencies.** If a wall engages during normal
    handling, the hold in front of it is too soft — fix the hold, don't tune
    the wall.
+
+### The coil-demand stability boundary (the last buzz, and the real "corner" physics)
+
+The final noise mechanism — a sustained buzz when rotating the handle while
+pressed into the workspace wall, surviving every software-limit fix — turned
+out to live in the plant itself. The evidence grid was decisive: rotation to
+the stop at **center** = quiet; wall press **without** rotation = quiet;
+wall + rotation held **static** = sustained oscillation with every software
+wall disengaged and gains steady. Two individually-stable stiff loops — the
+translational wall spring and the attitude hold (1–2 N·m static torque when
+rotation is held) — **cross-couple through the maglev's actuation matrix,
+whose axis-decoupling is calibrated at the center pose and degrades toward
+the rim.**
+
+A three-rung radius ladder (identical rotate-and-hold protocol, flight
+recorder + loop-state columns) mapped the boundary:
+
+| Wall radius | Rotate-and-hold at the wall |
+|---|---|
+| 11.5 mm (p=16000) | posRough 0.032 / rotRough 0.044, audible buzz — tipped by 8 N + ~1 N·m |
+| 10.5 mm (p=16000) | onset only on a 10–14 N press-through (deeper penetration = more force: the controller-side spring has **no 8 N clamp**), more violent when it tipped |
+| 9.0 mm (p=16000) | never reached threshold — quiet |
+
+Unified model: **instability follows total coil demand (wall force + hold
+torque) against a threshold that drops with absolute radius.** This is also
+the third reason bunny's ±5 mm ConstrainAxis cube matters — it keeps the
+coils in the well-conditioned region — and it retroactively explains the
+early "corner vibration" episodes (10.5–11.6 mm with ~1° incidental tilt):
+same coupling, milder.
+
+**Production configuration (hardware-validated at max effort — presses,
+rotation-and-hold, and both combined, at every wall: quiet):**
+`BOUNDARY_R = 10.0 mm`, boundary `p = 8000` — smaller radius (better
+conditioning) and half the spring (half the loop gain AND half the coil
+force per mm of penetration). Feel: 8 N at 1 mm penetration — a slightly
+deeper but still firm cushion; 2.2 mm of runway to the stator. The
+perimeter-mapping idea from the retired mechanical-envelope era is
+superseded by this stability map.
 
 ### Post-mortem: why the gains must stay always-on (failed gating experiment)
 
@@ -486,10 +524,11 @@ for deformables/grazing (where the proxy doesn't pin). Data: `lookAhead`,
 **Start** (`SOFAHapticDevice::init` → `StartHaptics`):
 connect → register button + fault callbacks (fail-fast: decoded fault → log
 dump → `exit(1)`) → `ml_Takeoff` (levitate to center) → **BOUNDARY gainset
-(p=16000, **d=0** translational) + boundary radius 11.5 mm** (default gains let
-the flotor push 0.2–0.3 mm through the virtual wall onto the ~12.2 mm
-stator; p=16000 reaches the 8 N force ceiling exactly at the 12.0 mm kill
-radius, and the parked flotor rests at ~11.56 mm) → gravity
+(p=8000, **d=0** translational) + boundary radius **10.0 mm** (the
+production point from the stability ladder — see the coil-demand section in
+§6; default gains once let the flotor push through onto the ~12.2 mm
+stator, and stiffer/larger configs crossed the coil-demand stability
+boundary; the parked flotor rests at ~10.1 mm) → gravity
 calibration (`FindGravity`, **sanity-checked against the known-good
 envelope** — |x|≤0.5 N, |y|≤1.3 N, z∈[4.4, 5.4] N, up to 3 attempts, launch
 ABORTS on persistent failure: one bad run returned a phantom 1.2 N lateral
@@ -513,7 +552,7 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | LCP solve timeout | 0.8 ms | Fit the mini-solve inside the 1 ms tick |
 | Velocity deadband | 10 µm | Kill differentiated sensor noise |
 | Velocity LPF | α = 0.1 | Smooth damping term (~10 ms lag) |
-| Damping (translation) | servo d = 12 free → 30 contact (2 N blend) → 60 in the wall approach band (11.2→11.6 mm) | Continuous three-signal blend, never mode-switched. Free space ~16 N·s/m drag (the feel win); contact dissipates ZOH energy; the wall term is controller-side = lag-free at the wall's 30 Hz resonance, and spans BOTH sides of the surface so unpreloaded walls can't bounce |
+| Damping (translation) | servo d = 12 free → 30 contact (2 N blend) → 60 in the wall approach band (9.7→10.1 mm) | Continuous three-signal blend, never mode-switched. Free space ~16 N·s/m drag (the feel win); contact dissipates ZOH energy; the wall term is controller-side = lag-free at the wall's 30 Hz resonance, and spans BOTH sides of the surface so unpreloaded walls can't bounce |
 | Software band damper | c=60 N·s/m across the approach band, bidirectional, 4 N cap, fast velocity (α=0.5) | Continuity from the band ramp; bidirectional is safe (the old chatter was step-engagement). Must use low-lag velocity: a damper ~90° late is a spring, past 90° an exciter |
 | Force clamp | ±8 N/axis | Hardware safety; caps despos offset at 2 mm |
 | Rendering stiffness | k=4000 (always on) | The PD spring that realizes the force — and, with the d-gain, the flotor's stability when released (§6 post-mortem; p is never gated to zero) |
@@ -521,7 +560,7 @@ unlock axes → re-`Takeoff` to hover centered → unregister → disconnect.
 | Rotational travel guard | ±4° tilt, ±6° yaw, software-only | Per-tick wall: despos clamp + gains blended over 1° up to p=300 + 50 Hz `[rot]` trace. `ml_ConstrainAxis`/CONSTRAINED gainset deliberately disarmed (§6) |
 | Coupled pose envelope | RETIRED — flat ±4° tilt / ±6° yaw everywhere | Every taper version ended up fighting the hand (sensor noise at 0°-rim; deliberate rotation at the 1.5° floor). Reintroduce only from perimeter-mapping data (§6) |
 | Fault policy | log dump + `exit(1)` | A faulted controller ignores all forces — never run a zombie session |
-| Boundary radius | 11.5 mm, BOUNDARY gainset p=16000/**d=0** (production) | Stiff *pure-spring* wall: the spring is continuous across the crossing, a boundary d-term is not — d=60 force steps under hand tremor were the measured edge-press grinding. The always-on servo d=30 damps both sides; landing is underdamped (soft bounce on release, by design). 0.7 mm inside the metal; 8 N cap exactly at the 12.0 mm kill radius |
+| Boundary radius | **10.0 mm, BOUNDARY gainset p=8000/d=0 (production, ladder-validated)** | Pure-spring wall (a boundary d-term steps discontinuously — chatter; damping lives in the approach band). 10.0 mm + p=8000 keeps total coil demand under the stability boundary at max hand effort — see the coil-demand section (§6). 2.2 mm of runway to the ~12.2 mm stator |
 | Gravity calibration check | \|x\|≤0.5, \|y\|≤1.3, z∈[4.4,5.4] N; 3 attempts, else abort | A skewed `FindGravity` (flotor disturbed mid-wiggle) once returned a phantom 1.2 N lateral push that dragged the parked flotor around the bowl |
 | Workspace kill switch | Two tiers: >12.0 mm for 25 ms **AND sliding** (v_tan > 5 mm/s) = grinding; >12.3 mm for 50 ms absolute | Grinding requires motion — static presses (even touching the ~12.2 mm stator, v1's rest pose for months) survive; sliding while deep kills. Exit = log dump + `_exit(1)`: no ml_Land (callback-thread RPC segfault), no `exit()` (destructor race). Fault handler exits the same way |
 | Speed limits | 10 m/s / 50 rad/s | Hardware safety net |

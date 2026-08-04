@@ -220,7 +220,7 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
    `ARCHITECTURE.md` §6 grinding post-mortem). The only *confirmed* metal
    contact was translational: pushing 0.2–0.3 mm through a weak default
    boundary wall to ~12.2 mm. The tilt-vs-radius coupled envelope (tilt
-   allowance 4° → 1.5° from 6 → 11.5 mm horizontal radius) remains in the
+   allowance 4° → 1.5° over horizontal radius) remained briefly in the
    driver as insurance — gap-clearance physics is real — but its original
    supporting observations are contaminated by chatter; a perimeter-mapping
    run with the quiet build will re-derive the true mechanical envelope.
@@ -234,9 +234,9 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
    virtual boundary onto the physical stator (~12.2 mm; measured r3=12.2–12.3
    while "parked") — grinding at launch, at rest, and on every press to the
    workspace edge. Configure `ML_GAINSET_TYPE_BOUNDARY` explicitly (driver:
-   p=16000, d=0 translational, radius pulled in to 11.5 mm — the wall force
-   reaches the driver's 8 N cap exactly at the 12.0 mm kill radius, and the
-   1 N bias parks the flotor at ~11.56 mm, off the metal). Safe with an
+   p=8000, d=0 translational, radius 10.0 mm — chosen from the coil-demand
+   stability ladder, see note 15; the 1 N bias parks the flotor at ~10.1 mm,
+   far off the metal). Safe with an
    always-on NORMAL servo inside the wall; boundary forces are additive.
 8. **The released flotor parks at the bottom of the workspace.** With the
    tracking-servo rendering scheme nothing anchors position in free space, so
@@ -286,6 +286,22 @@ override or extend the manual. Cross-reference: `ARCHITECTURE.md` §6/§10/§12.
     runs atexit handlers and static destructors while SOFA/GL threads are
     live → teardown race, segfault after the shutdown messages. Print,
     fflush, dump the log, then `_exit(1)`.
+14b. **The controller-side boundary spring is NOT covered by your force
+    clamp.** `MAX_FORCE`-style clamps only bound the wrench the driver
+    renders; the BOUNDARY gainset delivers p × penetration without limit —
+    a hard press through the wall demanded 10–14 N of coil force in
+    testing. Budget coil demand with the spring constant, not the clamp.
+15. **Coil-demand stability boundary: don't run high wall force + high hold
+    torque far off-center.** The actuation matrix's axis-decoupling is
+    calibrated at the center pose and degrades toward the rim; two
+    individually-stable stiff loops (translational wall + attitude hold
+    under load) cross-couple into a sustained oscillation when TOTAL coil
+    demand exceeds a radius-dependent threshold. Measured ladder (identical
+    rotate-and-hold protocol): 11.5 mm wall tipped at 8 N + ~1 N·m;
+    10.5 mm needed a 10–14 N press-through; 9.0 mm never tipped.
+    Production: 10.0 mm wall with p=8000 (half gain, half force per mm) —
+    validated quiet at max effort. Bunny's ±5 mm cube kept it in the good
+    region all along.
 14. **Grinding requires motion — kill on sliding, not on pressing.** Static
     contact with the stator (~12.2 mm) is benign: v1's released flotor
     rested there for months. A workspace kill switch keyed on depth alone
